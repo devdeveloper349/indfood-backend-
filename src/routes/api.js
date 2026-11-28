@@ -9,6 +9,7 @@ const paymentController = require('../controllers/paymentController');
 const restaurantController = require('../controllers/restaurantController');
 const adminController = require('../controllers/adminController');
 const promoController = require('../controllers/promoController');
+const mediaController = require('../controllers/mediaController');
 
 // 1. Auth routes (Real Google & Email Authentication)
 router.post('/auth/send-otp', authController.sendEmailOtp);
@@ -88,5 +89,9 @@ router.post('/admin/commission', adminController.requireAdmin, adminController.u
 router.post('/admin/reset-database', adminController.requireAdmin, adminController.resetDatabase);
 router.get('/admin/rider-lookup', adminController.requireAdmin, adminController.lookupRider);
 router.post('/admin/rider-toggle-block', adminController.requireAdmin, adminController.toggleBlockRider);
+
+// 9. Server-Hosted Media Routes
+router.get('/media/order-ringtone', mediaController.streamOrderRingtone);
+router.head('/media/order-ringtone', mediaController.streamOrderRingtone);
 
 module.exports = router;
