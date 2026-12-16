@@ -8,3 +8,4 @@ data/database.json.*
 data/*.backup*
 data/*.bak*
 *.keystore
+.neon
