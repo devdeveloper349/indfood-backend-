@@ -1,3 +1,4 @@
+require('./testDbIsolation');
 const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 const { readDb, writeDb } = require('../src/models/db');

@@ -3,3 +3,8 @@ node_modules/
 *.log
 *.tmp
 *.bak
+data/database.json
+data/database.json.*
+data/*.backup*
+data/*.bak*
+*.keystore

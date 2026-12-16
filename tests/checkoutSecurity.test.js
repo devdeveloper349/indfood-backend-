@@ -1,15 +1,31 @@
+require('./testDbIsolation');
 const crypto = require('crypto');
 const path = require('path');
+const jwt = require('jsonwebtoken');
 const { readDb, writeDb } = require('../src/models/db');
+const { getJwtSecret } = require('../src/config/jwt');
 const razorpay = require('../src/config/razorpay');
 const paymentController = require('../src/controllers/paymentController');
 const orderController = require('../src/controllers/orderController');
 
 // Helper to simulate express req/res
 function mockReqRes(body = {}, headers = {}) {
+  const defaultCustToken = jwt.sign(
+    {
+      id: body.customerId || 'cust_fp_user',
+      phone: body.customerPhone || '9876543210',
+      role: 'customer',
+      name: body.customerName || 'Test Customer'
+    },
+    getJwtSecret(),
+    { expiresIn: '1h' }
+  );
+  const effectiveHeaders = Object.keys(headers).length > 0
+    ? headers
+    : { authorization: `Bearer ${defaultCustToken}` };
   const req = {
     body,
-    headers,
+    headers: effectiveHeaders,
     params: {},
     query: {},
     io: { emit: () => {} }

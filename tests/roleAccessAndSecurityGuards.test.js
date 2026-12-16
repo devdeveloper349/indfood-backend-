@@ -1,3 +1,4 @@
+require('./testDbIsolation');
 const assert = require('assert');
 const jwt = require('jsonwebtoken');
 const { readDb, writeDb } = require('../src/models/db');
@@ -116,6 +117,7 @@ async function runSecurityTests() {
     secRest = {
       id: 'rest_sec_guard_1',
       name: 'Security Guard Test Kitchen',
+      phone: '9826033333',
       latitude: '22.7196',
       longitude: '75.8577',
       commissionPercent: 15,
@@ -220,6 +222,16 @@ async function runSecurityTests() {
       permanentRiderId: 'rider1perm123',
       kycStatus: 'APPROVED',
       isOnline: true
+    });
+  }
+  if (!currentDb.users.find(u => u.id === rider1User.id || (u.phone && String(u.phone).slice(-10) === String(rider1User.phone).slice(-10)))) {
+    currentDb.users.push({
+      id: rider1User.id,
+      phone: rider1User.phone,
+      name: rider1User.name,
+      email: `${rider1User.phone}@indfood.app`,
+      role: 'rider',
+      permanentRiderId: 'rider1perm123'
     });
   }
   if (!currentDb.riders.find(r => r.userId === rider2User.id)) {
@@ -480,10 +492,12 @@ async function runSecurityTests() {
   );
 
   // Test 22: Rider login via kycController.riderLogin returns valid signed JWT & verifies DB persistence
+  const riderLoginOtp = '724109';
+  setServerOtp(rider1User.phone, riderLoginOtp, 10 * 60 * 1000, 'rider_login');
   const { req: reqRiderLogin, res: resRiderLogin } = mockReqRes({
-    body: { phone: rider1User.phone }
+    body: { phone: rider1User.phone, otp: riderLoginOtp }
   });
-  kycController.riderLogin(reqRiderLogin, resRiderLogin);
+  await kycController.riderLogin(reqRiderLogin, resRiderLogin);
   const riderLoginToken = resRiderLogin.getResponse()?.token;
   let decodedRiderToken = null;
   try {
@@ -509,13 +523,16 @@ async function runSecurityTests() {
   preCleanupDb.users = (preCleanupDb.users || []).filter(u => u.phone !== newRiderPhone);
   writeDb(preCleanupDb);
 
+  const kycRegOtp = '835210';
+  setServerOtp(newRiderPhone, kycRegOtp, 10 * 60 * 1000, 'kyc');
   const { req: reqKycSubmit, res: resKycSubmit } = mockReqRes({
     body: {
       name: 'New Registered Rider',
       mobileNumber: newRiderPhone,
       panNumber: 'ABCDE1234F',
       dob: '1998-05-15',
-      bikeNumber: 'MP-09-AB-1234'
+      bikeNumber: 'MP-09-AB-1234',
+      otp: kycRegOtp
     }
   });
   await kycController.submitKyc(reqKycSubmit, resKycSubmit);
@@ -536,11 +553,27 @@ async function runSecurityTests() {
     decodedKycToken.role === 'rider' &&
     decodedKycToken.permanentRiderId === kycSubmitPermId &&
     persistedRiderInDb &&
-    persistedRiderInDb.kycStatus === 'APPROVED' &&
+    persistedRiderInDb.kycStatus === 'PENDING' &&
     persistedNewUserInDb &&
     persistedNewUserInDb.role === 'rider',
-    '23. Rider KYC registration creates persistent Rider & User records in DB with verified signed JWT',
+    '23. Rider KYC registration creates persistent Rider & User records in DB with verified signed JWT (PENDING Admin review)',
     `Status: ${resKycSubmit.getStatusCode()}, DB Rider KYC: ${persistedRiderInDb?.kycStatus}, DB User Role: ${persistedNewUserInDb?.role}, PermId: ${kycSubmitPermId}`
+  );
+
+  // Genuine Admin KYC Approval: Admin verifies documents and approves rider
+  const { req: reqAdminApprove, res: resAdminApprove } = mockReqRes({
+    body: { phone: newRiderPhone },
+    headers: { authorization: `Bearer ${adminToken}` }
+  });
+  kycController.approveKyc(reqAdminApprove, resAdminApprove);
+  const dbAfterApprove = readDb();
+  const approvedRider = (dbAfterApprove.riders || []).find(r => r.phone === newRiderPhone);
+  testAssert(
+    resAdminApprove.getStatusCode() === 200 &&
+    approvedRider &&
+    approvedRider.kycStatus === 'APPROVED',
+    '23b. Admin successfully approves Rider KYC -> status updated to APPROVED',
+    `Status: ${resAdminApprove.getStatusCode()}, KYC Status: ${approvedRider?.kycStatus}`
   );
 
   // Test 24: Actual Flow - Newly registered Rider token used on actual protected endpoint (getOrderDetails)
@@ -857,8 +890,16 @@ async function runSecurityTests() {
   preParallelDb.users = (preParallelDb.users || []).filter(u => u.phone !== concurrentPhone);
   writeDb(preParallelDb);
 
+  const concurrentRiderToken = generateUserJwt({
+    id: 'usr_concurrent_rd',
+    phone: concurrentPhone,
+    role: 'rider',
+    name: 'Concurrent Rider'
+  });
+
   const parallelKycRequests = Array.from({ length: 5 }, (_, i) => {
     const { req, res } = mockReqRes({
+      headers: { authorization: `Bearer ${concurrentRiderToken}` },
       body: {
         name: `Concurrent Rider ${i}`,
         mobileNumber: concurrentPhone,
@@ -999,15 +1040,25 @@ async function runSecurityTests() {
     `Status: ${resAttackerKyc.getStatusCode()}, Token: ${resAttackerKyc.getResponse()?.token || 'None'}, Message: ${resAttackerKyc.getResponse()?.message}`
   );
 
-  // Step 2b: Attacker tries riderLogin with victim customer's phone
-  const { req: reqAttackerRiderLogin, res: resAttackerRiderLogin } = mockReqRes({
+  // Step 2b: Attacker tries riderLogin with victim customer's phone (both unauthenticated and with OTP)
+  const { req: reqUnauthRiderLogin, res: resUnauthRiderLogin } = mockReqRes({
     body: { phone: victimCust.phone }
   });
-  kycController.riderLogin(reqAttackerRiderLogin, resAttackerRiderLogin);
+  await kycController.riderLogin(reqUnauthRiderLogin, resUnauthRiderLogin);
+
+  const attackerVictimOtp = '914502';
+  setServerOtp(victimCust.phone, attackerVictimOtp, 10 * 60 * 1000, 'rider_login');
+  const { req: reqAttackerRiderLogin, res: resAttackerRiderLogin } = mockReqRes({
+    body: { phone: victimCust.phone, otp: attackerVictimOtp }
+  });
+  await kycController.riderLogin(reqAttackerRiderLogin, resAttackerRiderLogin);
   testAssert(
-    resAttackerRiderLogin.getStatusCode() === 403 && !resAttackerRiderLogin.getResponse()?.token,
-    '32b. [Rider Login Exploit Mitigation] Rider login using victim Customer phone is strictly REJECTED (403 Forbidden)',
-    `Status: ${resAttackerRiderLogin.getStatusCode()}, Token: ${resAttackerRiderLogin.getResponse()?.token || 'None'}`
+    resUnauthRiderLogin.getStatusCode() === 401 &&
+    !resUnauthRiderLogin.getResponse()?.token &&
+    resAttackerRiderLogin.getStatusCode() === 403 &&
+    !resAttackerRiderLogin.getResponse()?.token,
+    '32b. [Rider Login Exploit Mitigation] Rider login using victim Customer phone is strictly REJECTED (401 unauth / 403 Forbidden with OTP)',
+    `Unauth: ${resUnauthRiderLogin.getStatusCode()}, OTP-verified: ${resAttackerRiderLogin.getStatusCode()}, Token: ${resAttackerRiderLogin.getResponse()?.token || 'None'}`
   );
 
   // Step 3 of Attack: Attacker with Rider JWT (even if phone matches victim customer) attempts to access victim's order

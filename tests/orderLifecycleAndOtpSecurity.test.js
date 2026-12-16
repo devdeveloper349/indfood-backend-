@@ -11,6 +11,7 @@
  * 7. Delivery OTP confidentiality and access boundaries.
  */
 
+require('./testDbIsolation');
 const jwt = require('jsonwebtoken');
 const authController = require('../src/controllers/authController');
 const orderController = require('../src/controllers/orderController');
@@ -145,14 +146,19 @@ async function runTestSuite() {
     `Status: ${resBadEmail.getStatusCode()}, Message: ${resBadEmail.getBody()?.message}`
   );
 
-  // 2. sendEmailOtp generates 6-digit OTP
+  // 2. sendEmailOtp generates 6-digit OTP stored in RAM, without exposing in client JSON response
   const resSendOtp = createMockRes();
   await authController.sendEmailOtp({ body: { email: 'alice_otp_test@indfood.app' } }, resSendOtp);
-  const aliceOtp = resSendOtp.getBody()?.otp;
+  const otpInResponse = resSendOtp.getBody()?.otp;
+  const aliceOtpRecord = authController.otpStore.get('alice_otp_test@indfood.app');
+  const aliceOtp = aliceOtpRecord?.otp;
   assertTest(
-    resSendOtp.getStatusCode() === 200 && /^\d{6}$/.test(aliceOtp),
-    '2. sendEmailOtp generates valid 6-digit numeric OTP and stores in RAM',
-    `Status: 200, OTP: ${aliceOtp}, Length: ${aliceOtp?.length}`
+    resSendOtp.getStatusCode() === 200 &&
+    otpInResponse === undefined &&
+    aliceOtpRecord &&
+    /^\d{6}$/.test(aliceOtp),
+    '2. sendEmailOtp generates valid 6-digit numeric OTP in RAM without exposing OTP in client JSON response',
+    `Status: 200, Exposed in JSON: ${otpInResponse !== undefined}, RAM OTP: ${aliceOtp}, Length: ${aliceOtp?.length}`
   );
 
   // 3. verifyOtp succeeds with valid OTP
@@ -208,9 +214,15 @@ async function runTestSuite() {
   db.users.push(resetUser);
   writeDb(db);
 
-  const resForgot = createMockRes();
+   const resForgot = createMockRes();
   authController.forgotPassword({ body: { email: 'pw_reset_user@indfood.app' } }, resForgot);
-  const resetOtp = resForgot.getBody()?.otp;
+  const resetOtpInResponse = resForgot.getBody()?.otp;
+  const resetOtp = authController.otpStore.get('pw_reset_user@indfood.app')?.otp;
+  assertTest(
+    resForgot.getStatusCode() === 200 && resetOtpInResponse === undefined && /^\d{6}$/.test(resetOtp),
+    '8a. forgotPassword generates OTP securely in RAM without exposing OTP in client JSON response',
+    `Status: ${resForgot.getStatusCode()}, Exposed in JSON: ${resetOtpInResponse !== undefined}`
+  );
 
   const resReset = createMockRes();
   authController.resetPassword({ body: { email: 'pw_reset_user@indfood.app', otp: resetOtp, newPassword: 'newSecretPassword2026!' } }, resReset);
@@ -812,8 +824,130 @@ async function runTestSuite() {
   );
 
   // ----------------------------------------------------
+  // TEST GROUP 7: RESTAURANT REGISTRATION & ACCEPT FLOW (HTTP E2E)
+  // ----------------------------------------------------
+  console.log('\n--- TEST GROUP 7: RESTAURANT REGISTRATION & ACCEPT FLOW (HTTP E2E) ---');
+  const http = require('http');
+  const express = require('express');
+  const apiRoutes = require('../src/routes/api');
+  const e2eApp = express();
+  e2eApp.use(express.json());
+  e2eApp.use('/api', apiRoutes);
+  const e2eServer = e2eApp.listen(0);
+  const e2ePort = e2eServer.address().port;
+
+  function httpJson(method, urlPath, body = null, headers = {}) {
+    return new Promise((resolve, reject) => {
+      const payload = body ? JSON.stringify(body) : null;
+      const reqHeaders = Object.assign({}, headers);
+      if (payload) {
+        reqHeaders['Content-Type'] = 'application/json';
+        reqHeaders['Content-Length'] = Buffer.byteLength(payload);
+      }
+      const req = http.request({
+        hostname: '127.0.0.1',
+        port: e2ePort,
+        path: '/api' + urlPath,
+        method,
+        headers: reqHeaders
+      }, (res) => {
+        let raw = '';
+        res.on('data', (c) => { raw += c; });
+        res.on('end', () => {
+          try { resolve({ status: res.statusCode, body: JSON.parse(raw) }); }
+          catch (_) { resolve({ status: res.statusCode, body: raw }); }
+        });
+      });
+      req.on('error', reject);
+      if (payload) req.write(payload);
+      req.end();
+    });
+  }
+
+  const e2ePhone = '9811223344';
+  const { setServerOtp } = require('../src/controllers/authController');
+  const e2eRestOtp = '519204';
+  setServerOtp(e2ePhone, e2eRestOtp, 10 * 60 * 1000, 'register');
+  const regRes = await httpJson('POST', '/restaurants/register', {
+    name: 'E2E Test Dhaba',
+    phone: e2ePhone,
+    ownerEmail: 'e2e_dhaba@indfood.app',
+    address: '100 Test Road, City',
+    city: 'Jaipur',
+    pincode: '302001',
+    otp: e2eRestOtp
+  });
+  assertTest(
+    regRes.status === 200 && regRes.body.success === true && Boolean(regRes.body.token) && Boolean(regRes.body.restaurant?.id),
+    '44. POST /api/restaurants/register issues a valid restaurant JWT token',
+    `Status: ${regRes.status}, RestaurantId: ${regRes.body?.restaurant?.id}, HasToken: ${Boolean(regRes.body?.token)}`
+  );
+
+  const e2eRestId = regRes.body.restaurant.id;
+  const e2eUserId = regRes.body.user.id;
+  const e2eToken = regRes.body.token;
+  const adminToken = jwt.sign({ id: 'usr_admin_e2e', role: 'admin' }, getJwtSecret(), { expiresIn: '1h' });
+
+  const approveRes = await httpJson('POST', '/admin/restaurants/approve', { restaurantId: e2eRestId }, {
+    Authorization: `Bearer ${adminToken}`
+  });
+  assertTest(
+    approveRes.status === 200 && approveRes.body.success === true,
+    '45. Admin approves newly registered restaurant before order acceptance',
+    `Status: ${approveRes.status}`
+  );
+
+  const e2eOrderId = `ORD-E2E-${Date.now()}`;
+  const dbNow = readDb();
+  dbNow.orders.push({
+    orderId: e2eOrderId,
+    customerId: 'cust_e2e_1',
+    customerPhone: '9000011111',
+    restaurantId: e2eRestId,
+    restaurantName: 'E2E Test Dhaba',
+    items: [{ name: 'Paneer Tikka', price: 220, quantity: 1 }],
+    orderStatus: 'PLACED',
+    paymentMethod: 'COD',
+    paymentStatus: 'PENDING',
+    financials: { foodTotal: 220, customerTotalPaid: 250 },
+    createdAt: new Date().toISOString()
+  });
+  writeDb(dbNow);
+
+  const acceptNoAuth = await httpJson('POST', '/orders/status', { orderId: e2eOrderId, status: 'ACCEPTED' });
+  assertTest(
+    acceptNoAuth.status === 401,
+    '46. POST /api/orders/status without token rejects with 401 Authentication required',
+    `Status: ${acceptNoAuth.status}, Message: ${acceptNoAuth.body?.message}`
+  );
+
+  const acceptOk = await httpJson('POST', '/orders/status', { orderId: e2eOrderId, status: 'ACCEPTED' }, {
+    Authorization: `Bearer ${e2eToken}`
+  });
+  assertTest(
+    acceptOk.status === 200 && acceptOk.body.success === true && acceptOk.body.order?.orderStatus === 'ACCEPTED',
+    '47. Approved restaurant accepts PLACED order via POST /api/orders/status using registration JWT',
+    `Status: ${acceptOk.status}, OrderStatus: ${acceptOk.body?.order?.orderStatus}`
+  );
+
+  const e2eLoginOtp = '618392';
+  setServerOtp(e2ePhone, e2eLoginOtp, 10 * 60 * 1000, 'login');
+  const loginRes = await httpJson('POST', '/auth/login', { phone: e2ePhone, role: 'restaurant', otp: e2eLoginOtp });
+  const readyOk = await httpJson('POST', '/orders/status', { orderId: e2eOrderId, status: 'READY_FOR_PICKUP' }, {
+    Authorization: `Bearer ${loginRes.body?.token}`
+  });
+  assertTest(
+    loginRes.status === 200 && Boolean(loginRes.body?.token) && readyOk.status === 200 && readyOk.body.order?.orderStatus === 'READY_FOR_PICKUP',
+    '48. Restaurant login via /api/auth/login issues valid JWT accepted by /api/orders/status',
+    `LoginStatus: ${loginRes.status}, ReadyStatus: ${readyOk.status}`
+  );
+
+  e2eServer.close();
+
+  // ----------------------------------------------------
   // CLEANUP TEST DATA
   // ----------------------------------------------------
+  const dbCleanup = readDb();
   const cleanupIds = [
     testOrderAlpha.orderId,
     testOrderPickup.orderId,
@@ -822,11 +956,13 @@ async function runTestSuite() {
     testOrderPlaced.orderId,
     testOrderDelivered.orderId,
     testOrderInTransit.orderId,
-    testOrderComplete.orderId
+    testOrderComplete.orderId,
+    e2eOrderId
   ];
-  db.orders = db.orders.filter(o => !cleanupIds.includes(o.orderId));
-  db.users = db.users.filter(u => u.id !== 'usr_test_pwd_reset');
-  writeDb(db);
+  dbCleanup.orders = dbCleanup.orders.filter(o => !cleanupIds.includes(o.orderId));
+  dbCleanup.users = dbCleanup.users.filter(u => u.id !== 'usr_test_pwd_reset' && u.id !== e2eUserId && u.phone !== e2ePhone);
+  dbCleanup.restaurants = (dbCleanup.restaurants || []).filter(r => r.id !== e2eRestId);
+  writeDb(dbCleanup);
 
   console.log('\n====================================================');
   console.log(`TEST SUMMARY: ${passedTests}/${totalTests} TESTS PASSED`);

@@ -2,39 +2,70 @@ const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 const { readDb, writeDb } = require('../models/db');
 const { generateOrderId, generateInd12DigitId, generateDeliveryOtp, generatePermanentRiderId } = require('../utils/idGenerator');
-const { calculateOrderFinancials } = require('../utils/pricingEngine');
+const { calculateOrderFinancials, calculateRiderPayout } = require('../utils/pricingEngine');
 const { getJwtSecret } = require('../config/jwt');
 const razorpay = require('../config/razorpay');
 const trackingManager = require('../services/trackingManager');
+const sessionManager = require('../services/sessionManager');
+
+function safeEmitToRoom(io, room, event, data) {
+  if (!io) return;
+  if (typeof io.to === 'function') {
+    io.to(room).emit(event, data);
+  } else if (typeof io.emit === 'function') {
+    io.emit(event, data);
+  }
+}
 
 /**
  * Authenticates request caller using cryptographically verified JWT or verified user session.
  * Does NOT blindly trust unauthenticated headers or query parameters.
  */
 function authenticateCaller(req, db) {
-  const authHeader = req.headers['authorization'] || '';
-  const token = authHeader.startsWith('Bearer ')
-    ? authHeader.slice(7).trim()
-    : (req.headers['x-auth-token'] || req.headers['x-session-token'] || (req.cookies && req.cookies.token) || '');
+  const authHeader = (req.headers && (req.headers['authorization'] || req.headers['x-auth-token'] || req.headers['x-session-token'] || (req.cookies && req.cookies.token))) || '';
+  let token = '';
+  if (authHeader) {
+    if (authHeader.toLowerCase().startsWith('bearer ')) {
+      token = authHeader.slice(7).trim();
+    } else {
+      token = authHeader.trim();
+    }
+  }
 
   if (!token) return null;
 
   // 1. Verify standard HMAC-SHA256 signed JWT
   try {
     const decoded = jwt.verify(token, getJwtSecret());
+    if (sessionManager.isTokenRevoked(token, decoded)) {
+      return null;
+    }
     const validRoles = ['customer', 'rider', 'restaurant', 'admin'];
     if (decoded && (decoded.id || decoded.phone)) {
       // Missing or invalid role is strictly rejected; NEVER default to 'customer'
       if (!decoded.role || !validRoles.includes(decoded.role)) {
         return null;
       }
+
+      let restId = decoded.restaurantId || null;
+      if (!restId && decoded.role === 'restaurant' && db) {
+        const cleanDecodedPhone = decoded.phone ? String(decoded.phone).replace(/\D/g, '').slice(-10) : '';
+        const foundRest = (db.restaurants || []).find(r =>
+          (r.userId && decoded.id && r.userId === decoded.id) ||
+          (r.ownerId && decoded.id && r.ownerId === decoded.id) ||
+          (cleanDecodedPhone && r.phone && String(r.phone).replace(/\D/g, '').slice(-10) === cleanDecodedPhone) ||
+          (decoded.email && r.ownerEmail && r.ownerEmail.toLowerCase() === decoded.email.toLowerCase())
+        );
+        if (foundRest) restId = foundRest.id;
+      }
+
       return {
         userId: decoded.id || null,
         phone: decoded.phone ? String(decoded.phone).replace(/\D/g, '').slice(-10) : '',
         email: decoded.email || '',
         role: decoded.role,
         name: decoded.name || '',
-        restaurantId: decoded.restaurantId || null,
+        restaurantId: restId,
         permanentRiderId: decoded.permanentRiderId || null
       };
     }
@@ -43,8 +74,8 @@ function authenticateCaller(req, db) {
   }
 
   // 2. Admin master secret (Server-to-server)
-  const ADMIN_SECRET = process.env.ADMIN_SECRET_KEY || 'indfood_admin_secret_2026';
-  if (token === ADMIN_SECRET || token === 'indfood_master_admin_token') {
+  const ADMIN_SECRET = process.env.ADMIN_SECRET_KEY;
+  if (ADMIN_SECRET && token === ADMIN_SECRET) {
     return {
       userId: 'usr_admin_master',
       phone: '',
@@ -57,24 +88,232 @@ function authenticateCaller(req, db) {
   return null;
 }
 
-/**
- * Sanitizes order objects for non-customer parties (riders, restaurants, public feeds, socket broadcasts).
- * Strips sensitive verification secrets (deliveryOtp) to prevent leakage before delivery.
- */
-function sanitizeOrderForNonCustomer(order) {
+function isCustomerOwnerOfOrder(auth, order) {
+  if (!auth || !order) return false;
+  if (auth.role === 'admin') return true;
+  if (auth.role !== 'customer') return false;
+  const orderCustPhone = order.customerPhone ? String(order.customerPhone).replace(/\D/g, '').slice(-10) : '';
+  const phoneMatch = Boolean(auth.phone && orderCustPhone && auth.phone === orderCustPhone);
+  const idMatch = Boolean(
+    auth.userId && order.customerId && (
+      order.customerId === auth.userId ||
+      (auth.phone && order.customerId === ('cust_' + auth.phone))
+    )
+  );
+  return Boolean(phoneMatch || idMatch);
+}
+
+function isAssignedRiderForOrder(auth, order, db) {
+  if (!auth || !order) return false;
+  if (auth.role === 'admin') return true;
+  if (auth.role !== 'rider' || !order.assignedRider) return false;
+  const riders = (db && db.riders) || [];
+  const riderRecord = riders.find(r =>
+    (auth.userId && r.userId === auth.userId) ||
+    (auth.phone && r.phone && String(r.phone).replace(/\D/g, '').slice(-10) === auth.phone) ||
+    (auth.email && r.email && r.email.toLowerCase() === auth.email.toLowerCase())
+  );
+  const riderUserId = auth.userId || (riderRecord ? riderRecord.userId : null);
+  const riderPermId = auth.permanentRiderId || (riderRecord ? riderRecord.permanentRiderId : null);
+  const riderPhone = auth.phone || (riderRecord && riderRecord.phone ? String(riderRecord.phone).replace(/\D/g, '').slice(-10) : null);
+
+  return Boolean(
+    (riderUserId && (order.assignedRider.userId === riderUserId || order.assignedRider.permanentRiderId === riderUserId)) ||
+    (riderPermId && (order.assignedRider.permanentRiderId === riderPermId || order.assignedRider.userId === riderPermId)) ||
+    (riderPhone && order.assignedRider.phone && String(order.assignedRider.phone).replace(/\D/g, '').slice(-10) === riderPhone)
+  );
+}
+
+function resolveAuthorizedRestaurantId(auth, db) {
+  if (!auth || auth.role !== 'restaurant') return null;
+  const users = (db && db.users) || [];
+  const restaurants = (db && db.restaurants) || [];
+  const user = users.find(u => u.id === auth.userId);
+  const verifiedRest = restaurants.find(r =>
+    (auth.restaurantId && r.id === auth.restaurantId) ||
+    (user && user.restaurantId && r.id === user.restaurantId) ||
+    (r.userId && auth.userId && r.userId === auth.userId) ||
+    (r.ownerId && auth.userId && r.ownerId === auth.userId) ||
+    (auth.phone && r.phone && String(r.phone).replace(/\D/g, '').slice(-10) === auth.phone) ||
+    (auth.email && r.ownerEmail && r.ownerEmail.toLowerCase() === auth.email.toLowerCase())
+  );
+  return verifiedRest ? verifiedRest.id : (auth.restaurantId || (user ? user.restaurantId : null));
+}
+
+function sanitizeOrderForCustomer(order) {
   if (!order || typeof order !== 'object') return order;
   const clone = { ...order };
+  ensureOrderDisplayId(clone);
+  delete clone.payloadFingerprint;
+  delete clone.idempotencyKey;
+  delete clone.razorpaySignature;
+  delete clone.riderOfferExpiries;
+  if (clone.financials && typeof clone.financials === 'object') {
+    const finClone = { ...clone.financials };
+    delete finClone.ownerCommission;
+    delete finClone.deliveryMargin;
+    delete finClone.ownerNetProfit;
+    clone.financials = finClone;
+  }
+  return clone;
+}
+
+function ensureOrderDisplayId(order) {
+  if (!order || typeof order !== 'object') return order;
+  const rawDisplay = order.displayOrderId ? String(order.displayOrderId).trim() : '';
+  const rawInd = order.indOrderId ? String(order.indOrderId).trim() : '';
+
+  if (/^\d{12}$/.test(rawDisplay)) {
+    order.displayOrderId = rawDisplay;
+    if (!/^IND\d{12}$/.test(rawInd)) {
+      order.indOrderId = `IND${rawDisplay}`;
+    }
+    return order;
+  }
+
+  if (/^IND\d{12}$/.test(rawInd)) {
+    order.displayOrderId = rawInd.slice(3);
+    order.indOrderId = rawInd;
+    return order;
+  }
+
+  const seed = String(order.orderId || '') + String(order.createdAt || '');
+  let hash = 5381;
+  for (let i = 0; i < seed.length; i++) {
+    hash = (((hash << 5) + hash) + seed.charCodeAt(i)) & 0x7fffffff;
+  }
+  const hashStr = String(hash).padStart(8, '1').slice(-8);
+  const numPart = (order.orderId ? String(order.orderId).replace(/\D/g, '') : '1234').padStart(4, '0').slice(-4);
+  order.displayOrderId = `${hashStr}${numPart}`;
+  order.indOrderId = `IND${order.displayOrderId}`;
+  return order;
+}
+
+function findOrderByAnyId(orders, rawId) {
+  if (!Array.isArray(orders) || !rawId) return null;
+  const cleanId = String(rawId).replace(/^#/, '').trim();
+  if (!cleanId) return null;
+  return orders.find(o =>
+    o && (
+      o.orderId === cleanId ||
+      o.displayOrderId === cleanId ||
+      o.indOrderId === cleanId ||
+      (cleanId.startsWith('IND') && (o.displayOrderId === cleanId.slice(3) || o.indOrderId === cleanId))
+    )
+  ) || null;
+}
+
+/**
+ * Checks whether a rider has arrived at the restaurant (Arrive at Shop) or progressed past arrival.
+ * Before arrival, public Order ID and complete customer order/item details are withheld from riders.
+ */
+function isRiderArrivedForVisibility(order) {
+  if (!order || typeof order !== 'object') return false;
+  return Boolean(
+    order.riderArrivedAtRestaurant ||
+    ['RIDER_ARRIVED', 'AT_RESTAURANT', 'HANDED_OVER', 'ON_THE_WAY', 'OUT_FOR_DELIVERY', 'DELIVERED'].includes(order.orderStatus)
+  );
+}
+
+/**
+ * Sanitizes order objects for non-customer parties (riders, restaurants, public feeds, socket broadcasts).
+ * Strips sensitive verification secrets (deliveryOtp) to prevent leakage before delivery,
+ * while exposing non-secret lockout timing metadata so clients can synchronize countdowns.
+ * When options.riderPreArrival is true (and rider has not yet arrived at shop), also withholds
+ * public Order IDs and customer food items/order details while preserving restaurant & trip preview fields.
+ */
+function sanitizeOrderForNonCustomer(order, options = {}) {
+  if (!order || typeof order !== 'object') return order;
+  const clone = { ...order };
+  ensureOrderDisplayId(clone);
   delete clone.deliveryOtp;
   delete clone.payloadFingerprint;
   delete clone.idempotencyKey;
   delete clone.razorpayOrderId;
   delete clone.razorpaySignature;
+  delete clone.riderOfferExpiries;
+
+  const now = Date.now();
+  const lockUntil = Number(clone.otpLockUntil) || 0;
+  if (lockUntil > now) {
+    clone.otpLockUntil = lockUntil;
+    clone.otpLockRemainingSec = Math.max(1, Math.ceil((lockUntil - now) / 1000));
+    clone.otpLockServerTime = now;
+    clone.isOtpLocked = true;
+  } else {
+    clone.otpLockRemainingSec = 0;
+    clone.isOtpLocked = false;
+  }
+
+  // Expose synchronized 45s offer countdown metadata when available
+  const riderKey = options.riderKey || null;
+  let offerExpiresAt = null;
+  if (riderKey && order.riderOfferExpiries && order.riderOfferExpiries[riderKey] !== undefined) {
+    offerExpiresAt = Number(order.riderOfferExpiries[riderKey]);
+  } else if (order.targetedRiderExpiresAt && (!riderKey || riderKey === order.targetedRiderPermanentId || riderKey === order.targetedRiderId)) {
+    offerExpiresAt = Number(order.targetedRiderExpiresAt);
+  }
+  if (offerExpiresAt && Number.isFinite(offerExpiresAt)) {
+    clone.offerExpiresAt = offerExpiresAt;
+    clone.offerServerTime = now;
+    clone.offerRemainingSec = Math.max(0, Math.ceil((offerExpiresAt - now) / 1000));
+  }
+
+  const hidePreArrival = Boolean(options.riderPreArrival && !isRiderArrivedForVisibility(order));
+  if (hidePreArrival) {
+    clone.itemCount = Array.isArray(order.items) ? order.items.length : 0;
+    clone.preArrivalPrivacyActive = true;
+    delete clone.displayOrderId;
+    delete clone.indOrderId;
+    delete clone.pickupCode;
+    delete clone.items;
+    delete clone.cookingInstructions;
+    delete clone.deliveryInstructions;
+    delete clone.customerPhone;
+    delete clone.customerName;
+    delete clone.customerEmail;
+    delete clone.foodTotal;
+    delete clone.totalAmount;
+    delete clone.grandTotal;
+    delete clone.total;
+    delete clone.amount;
+    delete clone.codAmount;
+    delete clone.codCashToCollect;
+    delete clone.deliveryFee;
+    delete clone.platformFee;
+    delete clone.promoCode;
+    delete clone.promoDiscount;
+  }
+
+  if (options.stripCustomerContact) {
+    delete clone.customerPhone;
+  }
+  if (clone.financials && typeof clone.financials === 'object') {
+    const finClone = { ...clone.financials };
+    delete finClone.ownerCommission;
+    delete finClone.deliveryMargin;
+    delete finClone.ownerNetProfit;
+    if (options.stripCustomerFees || hidePreArrival) {
+      delete finClone.deliveryFee;
+      delete finClone.platformFee;
+      delete finClone.customerTotalPaid;
+    }
+    if (hidePreArrival) {
+      delete finClone.foodTotal;
+      delete finClone.promoDiscount;
+      delete finClone.restaurantCommissionPercent;
+      delete finClone.restaurantEarning;
+      delete finClone.restaurantNetPayout;
+    }
+    clone.financials = finClone;
+  }
+
   return clone;
 }
 
-function sanitizeOrdersForNonCustomer(orders) {
+function sanitizeOrdersForNonCustomer(orders, options = {}) {
   if (!Array.isArray(orders)) return orders;
-  return orders.map(o => sanitizeOrderForNonCustomer(o));
+  return orders.map(o => sanitizeOrderForNonCustomer(o, options));
 }
 
 /**
@@ -102,10 +341,6 @@ function findOrEnsureRider(db, params = {}) {
       rider.permanentRiderId = generatePermanentRiderId(rider.name || 'Rider');
       writeDb(db);
     }
-    if (rider.kycStatus !== 'APPROVED') {
-      rider.kycStatus = 'APPROVED';
-      writeDb(db);
-    }
     return rider;
   }
 
@@ -131,8 +366,8 @@ function findOrEnsureRider(db, params = {}) {
     email: newEmail,
     name: newName,
     permanentRiderId: permId,
-    kycStatus: 'APPROVED',
-    isOnline: true,
+    kycStatus: 'PENDING',
+    isOnline: false,
     walletBalance: 0,
     completedTrips: 0,
     bikeNumber: 'BIKE-REG',
@@ -141,6 +376,69 @@ function findOrEnsureRider(db, params = {}) {
   db.riders.push(rider);
   writeDb(db);
   return rider;
+}
+
+function isValidLatLng(lat, lng) {
+  if (lat === undefined || lat === null || lat === '' || lng === undefined || lng === null || lng === '') {
+    return false;
+  }
+  const nLat = Number(lat);
+  const nLng = Number(lng);
+  if (!Number.isFinite(nLat) || !Number.isFinite(nLng)) return false;
+  if (nLat < -90 || nLat > 90 || nLng < -180 || nLng > 180) return false;
+  if (nLat === 0 && nLng === 0) return false;
+  return true;
+}
+
+function enrichOrderRestaurantDetails(order, restaurantsMap) {
+  if (!order || !restaurantsMap) return;
+  const rest = restaurantsMap[order.restaurantId];
+  if (!rest) return;
+  if (!order.restaurantAddress) order.restaurantAddress = rest.address || '';
+  if (!order.restaurantPhone) order.restaurantPhone = rest.phone || '';
+  if (!order.restaurantLat && rest.latitude) order.restaurantLat = parseFloat(rest.latitude);
+  if (!order.restaurantLng && rest.longitude) order.restaurantLng = parseFloat(rest.longitude);
+}
+
+function computeServerRiderTripPreview(order, riderLat, riderLng, settings = {}) {
+  let pickupKm = 1.5;
+  if (isValidLatLng(riderLat, riderLng) && isValidLatLng(order.restaurantLat, order.restaurantLng)) {
+    pickupKm = calculateHaversineDistanceKm(
+      Number(riderLat),
+      Number(riderLng),
+      Number(order.restaurantLat),
+      Number(order.restaurantLng)
+    );
+  } else if (order.financials && order.financials.pickupDistanceKm !== undefined && Number.isFinite(Number(order.financials.pickupDistanceKm))) {
+    pickupKm = Math.max(0.5, Number(order.financials.pickupDistanceKm));
+  }
+
+  let deliveryKm = Math.max(0.5, Number(order.financials?.deliveryDistanceKm || order.distanceKm) || 2.5);
+  if (isValidLatLng(order.restaurantLat, order.restaurantLng) && isValidLatLng(order.customerLat, order.customerLng)) {
+    deliveryKm = calculateHaversineDistanceKm(
+      Number(order.restaurantLat),
+      Number(order.restaurantLng),
+      Number(order.customerLat),
+      Number(order.customerLng)
+    );
+  }
+
+  const totalTripKm = Math.round((pickupKm + deliveryKm) * 10) / 10;
+  const perKmRate = settings.riderPerKmRate !== undefined ? Number(settings.riderPerKmRate) : 12.00;
+  const incentiveActive = settings.riderIncentiveActive !== false;
+  const incentiveBonus = incentiveActive ? Number(settings.riderIncentiveBonus !== undefined ? settings.riderIncentiveBonus : 15.00) : 0;
+  const payoutSplit = calculateRiderPayout(totalTripKm, 0, false, perKmRate, incentiveBonus, incentiveActive);
+
+  return {
+    pickupKm,
+    deliveryKm,
+    totalTripKm,
+    perKmRate: payoutSplit.perKmRate,
+    distPay: payoutSplit.distancePay,
+    incentiveActive: payoutSplit.incentiveActive,
+    incentiveBonus: payoutSplit.incentiveBonus,
+    finalPayout: payoutSplit.riderPayout
+  };
 }
 
 function calculateHaversineDistanceKm(lat1, lon1, lat2, lon2) {
@@ -261,9 +559,63 @@ async function createOrder(req, res) {
     }
 
     const db = readDb();
+
+    // Strict Caller Authentication & Customer Identity Binding (Prevent account takeover & victim JWT minting)
+    const auth = authenticateCaller(req, db);
+    if (!auth) {
+      return res.status(401).json({
+        success: false,
+        message: 'Authentication required: Please log in with a valid customer session before placing an order.'
+      });
+    }
+    if (auth.role !== 'customer' && auth.role !== 'admin') {
+      return res.status(403).json({
+        success: false,
+        message: 'Forbidden: Only authenticated customer accounts can place orders.'
+      });
+    }
+
+    const cleanRequestPhone = customerPhone ? String(customerPhone).replace(/\D/g, '').slice(-10) : '';
+    if (auth.role !== 'admin') {
+      if (auth.phone && cleanRequestPhone && auth.phone !== cleanRequestPhone) {
+        return res.status(403).json({
+          success: false,
+          message: 'Forbidden: You cannot place an order using another customer\'s phone number.'
+        });
+      }
+      if (
+        customerId &&
+        String(customerId).trim() !== String(auth.userId) &&
+        !(auth.phone && String(customerId).trim() === ('cust_' + auth.phone))
+      ) {
+        return res.status(403).json({
+          success: false,
+          message: 'Forbidden: You cannot place an order under another customer\'s identity.'
+        });
+      }
+    }
+
+    const verifiedCustomerPhone = auth.role === 'admin'
+      ? cleanRequestPhone
+      : (auth.phone || cleanRequestPhone);
+    const verifiedCustomerId = auth.role === 'admin'
+      ? (customerId || (verifiedCustomerPhone ? `cust_${verifiedCustomerPhone}` : 'cust_admin'))
+      : (customerId || auth.userId || (verifiedCustomerPhone ? `cust_${verifiedCustomerPhone}` : 'cust_verified'));
+
     const restaurant = db.restaurants.find(r => r.id === restaurantId);
     if (!restaurant) {
       return res.status(404).json({ success: false, message: 'Restaurant not found' });
+    }
+
+    // Restaurant Verification Guard: Pending or rejected restaurants cannot receive customer orders
+    const isRestApproved = (restaurant.verificationStatus === undefined || restaurant.verificationStatus === 'APPROVED') && restaurant.isApproved !== false;
+    if (!isRestApproved) {
+      return res.status(403).json({
+        success: false,
+        message: restaurant.verificationStatus === 'REJECTED'
+          ? 'Cannot place order: This restaurant application was rejected by Admin.'
+          : 'Cannot place order: This restaurant is pending Admin verification.'
+      });
     }
 
     // Strict Item & Food Subtotal Validation (Zero Food Subtotal Guard)
@@ -328,8 +680,8 @@ async function createOrder(req, res) {
 
     // Generate deterministic SHA-256 payload fingerprint
     const payloadFingerprint = computeOrderPayloadFingerprint({
-      customerId,
-      customerPhone,
+      customerId: verifiedCustomerId,
+      customerPhone: verifiedCustomerPhone,
       restaurantId,
       items,
       restaurant,
@@ -531,9 +883,9 @@ async function createOrder(req, res) {
       indOrderId,
       idempotencyKey: idempotencyKey || null,
       payloadFingerprint: payloadFingerprint || null,
-      customerId: customerId || 'cust_demo',
+      customerId: verifiedCustomerId,
       customerName,
-      customerPhone,
+      customerPhone: verifiedCustomerPhone,
       restaurantId,
       restaurantName: restaurant.name,
       restaurantAddress: restaurant.address || 'Restaurant Location',
@@ -586,28 +938,15 @@ async function createOrder(req, res) {
     // If online, do NOT broadcast to restaurant or riders until payment is verified!
     if (paymentMethod !== 'ONLINE' && req.io) {
       const broadcastOrder = sanitizeOrderForNonCustomer(newOrder);
-      req.io.emit('new_order_restaurant', broadcastOrder);
-      req.io.emit('global_order_update', broadcastOrder);
+      safeEmitToRoom(req.io, `restaurant_${newOrder.restaurantId}`, 'new_order_restaurant', broadcastOrder);
+      safeEmitToRoom(req.io, 'admin_room', 'new_order_restaurant', broadcastOrder);
+      safeEmitToRoom(req.io, 'admin_room', 'global_order_update', broadcastOrder);
     }
-
-    // Generate verified signed JWT for customer so future tracking and order history calls are cryptographically authenticated
-    const cleanCustomerPhone = customerPhone ? String(customerPhone).replace(/\D/g, '').slice(-10) : '';
-    const customerToken = jwt.sign(
-      {
-        id: newOrder.customerId,
-        phone: cleanCustomerPhone,
-        role: 'customer',
-        name: customerName
-      },
-      getJwtSecret(),
-      { expiresIn: '30d' }
-    );
 
     return res.json({
       success: true,
       message: 'Order created successfully!',
       order: newOrder,
-      customerToken,
       razorpayOrder: razorpayOrder ? {
         id: razorpayOrder.id,
         amount: razorpayOrder.amount,
@@ -631,28 +970,12 @@ async function createOrder(req, res) {
 function getOrderDetails(req, res) {
   const { orderId } = req.params;
   const db = readDb();
-  const cleanId = String(orderId || '').trim();
-  const order = db.orders.find(o =>
-    o.orderId === cleanId ||
-    o.displayOrderId === cleanId ||
-    o.indOrderId === cleanId ||
-    (cleanId.startsWith('IND') && (o.displayOrderId === cleanId.replace(/^IND/, '') || o.indOrderId === cleanId))
-  );
+  const order = findOrderByAnyId(db.orders, orderId);
   if (!order) {
     return res.status(404).json({ success: false, message: 'Order not found' });
   }
 
-  if (!order.displayOrderId) {
-    const seed = String(order.orderId || '') + String(order.createdAt || '');
-    let hash = 5381;
-    for (let i = 0; i < seed.length; i++) {
-      hash = (((hash << 5) + hash) + seed.charCodeAt(i)) & 0x7fffffff;
-    }
-    const hashStr = String(hash).padStart(8, '1').slice(-8);
-    const numPart = (order.orderId ? order.orderId.replace(/\D/g, '') : '1234').padStart(4, '0').slice(-4);
-    order.displayOrderId = `${hashStr}${numPart}`;
-    order.indOrderId = `IND${order.displayOrderId}`;
-  }
+  ensureOrderDisplayId(order);
   const rest = (db.restaurants || []).find(r => r.id === order.restaurantId);
   if (rest) {
     if (!order.restaurantAddress) order.restaurantAddress = rest.address || '';
@@ -701,8 +1024,6 @@ function getOrderDetails(req, res) {
     });
   }
 
-  const orderCustPhone = order.customerPhone ? String(order.customerPhone).replace(/\D/g, '').slice(-10) : '';
-
   // 1. Admin access: permitted full order details
   if (auth.role === 'admin') {
     return res.json({ success: true, order });
@@ -710,18 +1031,9 @@ function getOrderDetails(req, res) {
 
   // 2. Customer access: role MUST be customer AND must match order's customer phone or customerId
   if (auth.role === 'customer') {
-    const phoneMatch = Boolean(auth.phone && orderCustPhone && auth.phone === orderCustPhone);
-    const idMatch = Boolean(
-      auth.userId && order.customerId && (
-        order.customerId === auth.userId ||
-        (auth.phone && order.customerId === ('cust_' + auth.phone))
-      )
-    );
-    const isCustomerOwner = Boolean(phoneMatch || idMatch);
-
-    if (isCustomerOwner) {
-      // Verified customer owner can see deliveryOtp and full customer order details
-      return res.json({ success: true, order });
+    if (isCustomerOwnerOfOrder(auth, order)) {
+      // Verified customer owner can see deliveryOtp and full customer order details (without internal secrets/margins)
+      return res.json({ success: true, order: sanitizeOrderForCustomer(order) });
     }
 
     return res.status(403).json({
@@ -732,47 +1044,23 @@ function getOrderDetails(req, res) {
 
   // 3. Rider access: must be genuinely assigned to this order
   if (auth.role === 'rider') {
-    const riderRecord = (db.riders || []).find(r =>
-      (auth.userId && r.userId === auth.userId) ||
-      (auth.phone && r.phone && String(r.phone).replace(/\D/g, '').slice(-10) === auth.phone) ||
-      (auth.email && r.email && r.email.toLowerCase() === auth.email.toLowerCase())
-    );
-    const riderUserId = auth.userId || (riderRecord ? riderRecord.userId : null);
-    const riderPermId = auth.permanentRiderId || (riderRecord ? riderRecord.permanentRiderId : null);
-    const riderPhone = auth.phone || (riderRecord && riderRecord.phone ? String(riderRecord.phone).replace(/\D/g, '').slice(-10) : null);
-
-    const isAssignedRider = Boolean(
-      order.assignedRider && (
-        (riderUserId && (order.assignedRider.userId === riderUserId || order.assignedRider.permanentRiderId === riderUserId)) ||
-        (riderPermId && (order.assignedRider.permanentRiderId === riderPermId || order.assignedRider.userId === riderPermId)) ||
-        (riderPhone && order.assignedRider.phone && String(order.assignedRider.phone).replace(/\D/g, '').slice(-10) === riderPhone)
-      )
-    );
-
-    if (!isAssignedRider) {
+    if (!isAssignedRiderForOrder(auth, order, db)) {
       return res.status(403).json({
         success: false,
         message: 'Access denied: You are not assigned to this order.'
       });
     }
 
-    // Return sanitized order for rider (deliveryOtp and payment secrets stripped)
-    return res.json({ success: true, order: sanitizeOrderForNonCustomer(order) });
+    // Return sanitized order for rider (deliveryOtp and payment secrets stripped; pre-arrival public ID & items restricted)
+    return res.json({
+      success: true,
+      order: sanitizeOrderForNonCustomer(order, { riderPreArrival: !isRiderArrivedForVisibility(order) })
+    });
   }
 
   // 4. Restaurant access: must belong to the verified restaurant
   if (auth.role === 'restaurant') {
-    const user = (db.users || []).find(u => u.id === auth.userId);
-    const verifiedRest = (db.restaurants || []).find(r =>
-      (auth.restaurantId && r.id === auth.restaurantId) ||
-      (user && user.restaurantId && r.id === user.restaurantId) ||
-      (r.userId && auth.userId && r.userId === auth.userId) ||
-      (r.ownerId && auth.userId && r.ownerId === auth.userId) ||
-      (auth.phone && r.phone && String(r.phone).replace(/\D/g, '').slice(-10) === auth.phone) ||
-      (auth.email && r.ownerEmail && r.ownerEmail.toLowerCase() === auth.email.toLowerCase())
-    );
-    const verifiedRestId = verifiedRest ? verifiedRest.id : (auth.restaurantId || (user ? user.restaurantId : null));
-
+    const verifiedRestId = resolveAuthorizedRestaurantId(auth, db);
     const isRestaurantOwner = Boolean(verifiedRestId && order.restaurantId === verifiedRestId);
 
     if (!isRestaurantOwner) {
@@ -817,6 +1105,7 @@ function dispatchRadarRider(order, db) {
   const rejectedRiders = order.rejectedRiderIds || [];
   const eligibleRiders = db.riders.filter(r =>
     r.kycStatus === 'APPROVED' &&
+    !r.isBlocked &&
     r.isOnline !== false &&
     !busyRiderIds.has(r.userId) &&
     !busyRiderIds.has(r.permanentRiderId) &&
@@ -834,7 +1123,7 @@ function dispatchRadarRider(order, db) {
     // If all available rejected or only 1 rider in network, cycle back
     if (rejectedRiders.length > 0) {
       order.rejectedRiderIds = [];
-      const anyEligible = db.riders.filter(r => r.kycStatus === 'APPROVED' && r.isOnline !== false);
+      const anyEligible = db.riders.filter(r => r.kycStatus === 'APPROVED' && !r.isBlocked && r.isOnline !== false);
       if (anyEligible.length > 0) {
         const selected = anyEligible[0];
         order.targetedRiderId = selected.userId;
@@ -859,21 +1148,72 @@ function listOrders(req, res) {
   let filtered = [...db.orders];
 
   if (req.query.availableForRider === 'true') {
-    const currentRiderId = req.query.riderUserId || req.query.riderId;
-    const currentRiderPhone = req.query.riderPhone;
+    const auth = authenticateCaller(req, db);
+    if (!auth) {
+      return res.status(401).json({
+        success: false,
+        message: 'Authentication required: You must provide a valid verified token to access rider trips.'
+      });
+    }
+
+    if (auth.role !== 'rider' && auth.role !== 'admin') {
+      return res.status(403).json({
+        success: false,
+        message: 'Access denied: Only delivery partners can access available rider trips.'
+      });
+    }
+
+    let rider = null;
+    if (auth.role === 'rider') {
+      const requestedRiderId = req.query.riderUserId || req.query.riderId;
+      const requestedRiderPhone = req.query.riderPhone ? String(req.query.riderPhone).replace(/\D/g, '').slice(-10) : '';
+      if (requestedRiderId && requestedRiderId !== auth.permanentRiderId && requestedRiderId !== auth.userId && requestedRiderId !== auth.phone) {
+        return res.status(403).json({
+          success: false,
+          message: 'Access denied: Cannot access trip feed for another delivery partner.'
+        });
+      }
+      if (requestedRiderPhone && auth.phone && requestedRiderPhone !== auth.phone) {
+        return res.status(403).json({
+          success: false,
+          message: 'Access denied: Cannot access trip feed for another delivery partner.'
+        });
+      }
+
+      rider = findOrEnsureRider(db, {
+        riderUserId: auth.userId,
+        permanentRiderId: auth.permanentRiderId,
+        riderPhone: auth.phone,
+        name: auth.name
+      });
+      if (!rider || rider.isBlocked || rider.kycStatus !== 'APPROVED') {
+        return res.status(403).json({
+          success: false,
+          message: 'Access denied: Only active KYC-approved delivery partners can access available trips.'
+        });
+      }
+    }
+
+    const currentRiderId = auth.role === 'rider'
+      ? (rider.permanentRiderId || rider.userId || rider.phone)
+      : (req.query.riderUserId || req.query.riderId || '');
+    const currentRiderPhone = auth.role === 'rider'
+      ? (rider.phone || auth.phone || '')
+      : (req.query.riderPhone || '');
+    const riderIdentifiers = new Set(
+      [currentRiderId, currentRiderPhone, rider?.permanentRiderId, rider?.userId, rider?.phone, auth.userId, auth.permanentRiderId, auth.phone]
+        .filter(Boolean)
+    );
+    const riderOfferKey = rider ? (rider.permanentRiderId || rider.userId || rider.phone) : currentRiderId;
+    const now = Date.now();
+    let dbDirty = false;
 
     filtered = filtered.filter(o => {
       // 1. Keep active trips assigned to THIS rider (so active order never disappears when navigating or backing!)
       if (o.assignedRider) {
-        const matchesId = currentRiderId && (
-          o.assignedRider.permanentRiderId === currentRiderId ||
-          o.assignedRider.userId === currentRiderId ||
-          o.assignedRider.phone === currentRiderId
-        );
-        const matchesPhone = currentRiderPhone && (
-          o.assignedRider.phone === currentRiderPhone
-        );
-        if (matchesId || matchesPhone) {
+        const assignedIds = [o.assignedRider.permanentRiderId, o.assignedRider.userId, o.assignedRider.phone].filter(Boolean);
+        const matchesThisRider = assignedIds.some(id => riderIdentifiers.has(id));
+        if (matchesThisRider) {
           return ['ACCEPTED_BY_RIDER', 'AT_RESTAURANT', 'HANDED_OVER', 'ON_THE_WAY', 'RIDER_ASSIGNED', 'OUT_FOR_DELIVERY', 'READY_FOR_PICKUP'].includes(o.orderStatus);
         }
         return false;
@@ -881,41 +1221,141 @@ function listOrders(req, res) {
 
       // 2. Otherwise keep available unassigned orders accepted by restaurant (or ready for pickup)
       if (!['ACCEPTED', 'PREPARING', 'READY_FOR_PICKUP'].includes(o.orderStatus)) return false;
-      
+
       // If rejected by this rider, don't show
       const rejected = o.rejectedRiderIds || [];
-      if (currentRiderId && (rejected.includes(currentRiderId) || (currentRiderPhone && rejected.includes(currentRiderPhone)))) {
+      if (rejected.some(id => riderIdentifiers.has(id))) {
         return false;
+      }
+
+      // Rotate expired targeted radar dispatch cleanly
+      if (o.targetedRiderId && o.targetedRiderExpiresAt && now >= Number(o.targetedRiderExpiresAt)) {
+        dispatchRadarRider(o, db);
+        dbDirty = true;
+      }
+
+      // Persist & enforce 45-second per-rider offer window across refreshes
+      if (riderOfferKey) {
+        o.riderOfferExpiries = o.riderOfferExpiries || {};
+        if (o.riderOfferExpiries[riderOfferKey] === undefined) {
+          const isTargeted = Boolean(
+            (rider && ((rider.permanentRiderId && o.targetedRiderPermanentId === rider.permanentRiderId) || (rider.userId && o.targetedRiderId === rider.userId)))
+          );
+          const targetedExpiry = Number(o.targetedRiderExpiresAt);
+          o.riderOfferExpiries[riderOfferKey] = (isTargeted && Number.isFinite(targetedExpiry) && targetedExpiry > now)
+            ? targetedExpiry
+            : (now + 45000);
+          dbDirty = true;
+        }
+        if (now >= Number(o.riderOfferExpiries[riderOfferKey])) {
+          return false;
+        }
       }
       return true;
     });
 
+    if (dbDirty) {
+      writeDb(db);
+    }
+
     // Enrich orders with restaurant details if missing
     const restaurantsMap = {};
     (db.restaurants || []).forEach(r => { restaurantsMap[r.id] = r; });
-    filtered.forEach(o => {
-      const rest = restaurantsMap[o.restaurantId];
-      if (rest) {
-        if (!o.restaurantAddress) o.restaurantAddress = rest.address || '';
-        if (!o.restaurantPhone) o.restaurantPhone = rest.phone || '';
-        if (!o.restaurantLat && rest.latitude) o.restaurantLat = parseFloat(rest.latitude);
-        if (!o.restaurantLng && rest.longitude) o.restaurantLng = parseFloat(rest.longitude);
-      }
-    });
+    filtered.forEach(o => enrichOrderRestaurantDetails(o, restaurantsMap));
+
+    const queryRiderLat = req.query.riderLat !== undefined ? req.query.riderLat : req.query.latitude;
+    const queryRiderLng = req.query.riderLng !== undefined ? req.query.riderLng : req.query.longitude;
+    const effRiderLat = isValidLatLng(queryRiderLat, queryRiderLng) ? Number(queryRiderLat) : (rider && isValidLatLng(rider.lastLat, rider.lastLng) ? Number(rider.lastLat) : null);
+    const effRiderLng = isValidLatLng(queryRiderLat, queryRiderLng) ? Number(queryRiderLng) : (rider && isValidLatLng(rider.lastLat, rider.lastLng) ? Number(rider.lastLng) : null);
+    const settings = db.settings || {};
+
+    const buildAvailableRiderView = (o) => {
+      const sanitized = sanitizeOrderForNonCustomer(o, {
+        riderKey: riderOfferKey,
+        riderPreArrival: true,
+        stripCustomerContact: true,
+        stripCustomerFees: true
+      });
+      const preview = computeServerRiderTripPreview(o, effRiderLat, effRiderLng, settings);
+      sanitized.financials = {
+        ...(sanitized.financials || {}),
+        pickupDistanceKm: preview.pickupKm,
+        deliveryDistanceKm: preview.deliveryKm,
+        totalDistanceKm: preview.totalTripKm,
+        distanceKm: preview.totalTripKm,
+        riderPerKmRate: preview.perKmRate,
+        riderDistancePay: preview.distPay,
+        riderIncentive: preview.incentiveBonus,
+        riderIncentiveActive: preview.incentiveActive,
+        riderPayout: preview.finalPayout
+      };
+      sanitized.distanceKm = preview.totalTripKm;
+      return sanitized;
+    };
 
     const activeOrderForRider = filtered.find(o => o.assignedRider);
-    const availableOrders = filtered.filter(o => !o.assignedRider && ['ACCEPTED', 'PREPARING', 'READY_FOR_PICKUP'].includes(o.orderStatus));
+    const availableOrders = filtered
+      .filter(o => !o.assignedRider && ['ACCEPTED', 'PREPARING', 'READY_FOR_PICKUP'].includes(o.orderStatus))
+      .reverse()
+      .map(buildAvailableRiderView);
+
+    const sanitizedActive = activeOrderForRider
+      ? sanitizeOrderForNonCustomer(activeOrderForRider, {
+          riderKey: riderOfferKey,
+          riderPreArrival: !isRiderArrivedForVisibility(activeOrderForRider)
+        })
+      : null;
+    const combinedOrders = [
+      ...(sanitizedActive ? [sanitizedActive] : []),
+      ...availableOrders
+    ];
 
     return res.json({
       success: true,
-      orders: sanitizeOrdersForNonCustomer([...filtered].reverse()),
-      availableOrders: sanitizeOrdersForNonCustomer([...availableOrders].reverse()),
-      activeOrderForRider: sanitizeOrderForNonCustomer(activeOrderForRider) || null
+      orders: combinedOrders,
+      availableOrders,
+      activeOrderForRider: sanitizedActive
     });
   }
 
-  // Restaurant orders request
+  // Restaurant orders request: Strictly Authenticated & Ownership Verified
   if (restaurantId) {
+    const auth = authenticateCaller(req, db);
+    if (!auth) {
+      return res.status(401).json({
+        success: false,
+        message: 'Authentication required: You must provide a valid verified token to access restaurant orders.'
+      });
+    }
+
+    if (auth.role !== 'admin' && auth.role !== 'restaurant') {
+      return res.status(403).json({
+        success: false,
+        message: 'Access denied: Only restaurant partners or admins can access restaurant order feeds.'
+      });
+    }
+
+    if (auth.role === 'restaurant') {
+      const verifiedRestId = resolveAuthorizedRestaurantId(auth, db);
+      if (!verifiedRestId || verifiedRestId !== restaurantId) {
+        return res.status(403).json({
+          success: false,
+          message: 'Access denied: You do not have permission to view orders for another restaurant.'
+        });
+      }
+    }
+
+    const restRec = (db.restaurants || []).find(r => r.id === restaurantId);
+    const isApproved = !restRec || ((restRec.verificationStatus === undefined || restRec.verificationStatus === 'APPROVED') && restRec.isApproved !== false);
+    if (!isApproved) {
+      return res.status(403).json({
+        success: false,
+        message: restRec && restRec.verificationStatus === 'REJECTED'
+          ? 'Access denied: Restaurant application was rejected by Admin.'
+          : 'Access denied: Restaurant is pending Admin verification and cannot receive or view orders.'
+      });
+    }
+
     filtered = filtered.filter(o => o.restaurantId === restaurantId);
     if (status) filtered = filtered.filter(o => o.orderStatus === status);
 
@@ -945,18 +1385,11 @@ function listOrders(req, res) {
   const cleanReqPhone = requestedPhone ? String(requestedPhone).replace(/\D/g, '').slice(-10) : '';
   const cleanReqId = requestedId ? String(requestedId).trim() : '';
 
-  // Reject unauthenticated requests attempting to query customer orders via raw phone / id
+  // Reject all unauthenticated requests to GET /api/orders
   if (!auth) {
-    if (cleanReqPhone || cleanReqId) {
-      return res.status(401).json({
-        success: false,
-        message: 'Authentication required: You must provide a valid verified token to view customer orders.'
-      });
-    }
-    // Public general query without credentials: only return sanitized non-customer orders
-    return res.json({
-      success: true,
-      orders: sanitizeOrdersForNonCustomer(filtered.reverse())
+    return res.status(401).json({
+      success: false,
+      message: 'Authentication required: You must provide a valid verified token to view orders.'
     });
   }
 
@@ -1005,6 +1438,7 @@ function listOrders(req, res) {
   const restaurantsMap = {};
   (db.restaurants || []).forEach(r => { restaurantsMap[r.id] = r; });
   filtered.forEach(o => {
+    ensureOrderDisplayId(o);
     const rest = restaurantsMap[o.restaurantId];
     if (rest) {
       if (!o.restaurantAddress) o.restaurantAddress = rest.address || '';
@@ -1052,7 +1486,7 @@ function updateOrderStatus(req, res) {
     });
   }
 
-  const order = db.orders.find(o => o.orderId === orderId);
+  const order = findOrderByAnyId(db.orders, orderId);
   if (!order) {
     return res.status(404).json({ success: false, message: 'Order not found' });
   }
@@ -1102,7 +1536,8 @@ function updateOrderStatus(req, res) {
           r.id === order.restaurantId &&
           ((r.ownerEmail && r.ownerEmail.toLowerCase() === (auth.email || '').toLowerCase()) ||
            (r.phone && String(r.phone).replace(/\D/g, '').slice(-10) === auth.phone) ||
-           (r.userId && r.userId === auth.userId))
+           (r.userId && r.userId === auth.userId) ||
+           (r.ownerId && r.ownerId === auth.userId))
         )
       );
       if (!ownsOrder) {
@@ -1133,13 +1568,25 @@ function updateOrderStatus(req, res) {
     }
 
     if (auth.role === 'restaurant') {
+      const restRec = (db.restaurants || []).find(r => r.id === order.restaurantId);
+      const isApproved = !restRec || ((restRec.verificationStatus === undefined || restRec.verificationStatus === 'APPROVED') && restRec.isApproved !== false);
+      if (!isApproved) {
+        return res.status(403).json({
+          success: false,
+          message: restRec && restRec.verificationStatus === 'REJECTED'
+            ? 'Access denied: Restaurant application was rejected by Admin.'
+            : 'Access denied: Restaurant is pending Admin verification and cannot accept or update orders.'
+        });
+      }
+
       const ownsOrder = Boolean(
         (auth.restaurantId && auth.restaurantId === order.restaurantId) ||
         (db.restaurants || []).some(r =>
           r.id === order.restaurantId &&
           ((r.ownerEmail && r.ownerEmail.toLowerCase() === (auth.email || '').toLowerCase()) ||
            (r.phone && String(r.phone).replace(/\D/g, '').slice(-10) === auth.phone) ||
-           (r.userId && r.userId === auth.userId))
+           (r.userId && r.userId === auth.userId) ||
+           (r.ownerId && r.ownerId === auth.userId))
         )
       );
       if (!ownsOrder) {
@@ -1179,9 +1626,19 @@ function updateOrderStatus(req, res) {
 
   if (req.io) {
     const publicOrder = sanitizeOrderForNonCustomer(order);
-    req.io.emit('order_status_update', publicOrder);
-    req.io.emit('new_order_available_rider', publicOrder);
-    req.io.emit('global_order_update', publicOrder);
+    const riderPublicOrder = sanitizeOrderForNonCustomer(order, { riderPreArrival: !isRiderArrivedForVisibility(order) });
+    safeEmitToRoom(req.io, `order_${order.orderId}`, 'order_status_updated', publicOrder);
+    safeEmitToRoom(req.io, `order_${order.orderId}`, 'order_status_update', publicOrder);
+    if (order.restaurantId) {
+      safeEmitToRoom(req.io, `restaurant_${order.restaurantId}`, 'order_status_updated', publicOrder);
+    }
+    if (order.assignedRider && order.assignedRider.userId) {
+      safeEmitToRoom(req.io, `rider_${order.assignedRider.userId}`, 'order_status_updated', riderPublicOrder);
+    }
+    if (['READY_FOR_PICKUP', 'PREPARED'].includes(status)) {
+      safeEmitToRoom(req.io, 'riders_approved', 'new_order_available_rider', riderPublicOrder);
+    }
+    safeEmitToRoom(req.io, 'admin_room', 'order_status_updated', publicOrder);
   }
 
   return res.json({
@@ -1216,7 +1673,7 @@ function riderRejectOrder(req, res) {
     });
   }
 
-  const order = db.orders.find(o => o.orderId === orderId);
+  const order = findOrderByAnyId(db.orders, orderId);
   if (!order) {
     return res.status(404).json({ success: false, message: 'Order not found' });
   }
@@ -1225,16 +1682,39 @@ function riderRejectOrder(req, res) {
     return res.status(409).json({
       success: false,
       message: 'Order is closed and cannot be rejected.',
-      order: sanitizeOrderForNonCustomer(order)
+      order: sanitizeOrderForNonCustomer(order, { riderPreArrival: true })
+    });
+  }
+
+  if (order.assignedRider) {
+    return res.status(409).json({
+      success: false,
+      message: 'Order has already been assigned to a delivery partner and cannot be rejected.',
+      order: sanitizeOrderForNonCustomer(order, { riderPreArrival: true })
     });
   }
 
   const riderUserId = auth.permanentRiderId || auth.userId || auth.phone;
   order.rejectedRiderIds = order.rejectedRiderIds || [];
-  if (riderUserId && !order.rejectedRiderIds.includes(riderUserId)) {
+  const callerIds = [riderUserId, auth.permanentRiderId, auth.userId, auth.phone].filter(Boolean);
+  if (callerIds.some(id => order.rejectedRiderIds.includes(id))) {
+    return res.json({
+      success: true,
+      isDuplicate: true,
+      message: 'Trip already rejected by this delivery partner.',
+      order: sanitizeOrderForNonCustomer(order, { riderPreArrival: true })
+    });
+  }
+  if (riderUserId) {
     order.rejectedRiderIds.push(riderUserId);
   }
+  order.riderOfferExpiries = order.riderOfferExpiries || {};
+  if (riderUserId) {
+    order.riderOfferExpiries[riderUserId] = Date.now() - 1;
+  }
   order.targetedRiderId = null;
+  order.targetedRiderName = null;
+  order.targetedRiderPermanentId = null;
   order.targetedRiderExpiresAt = null;
 
   trackingManager.clearLocation(orderId, 'REASSIGNED');
@@ -1244,15 +1724,23 @@ function riderRejectOrder(req, res) {
 
   if (req.io) {
     const publicOrder = sanitizeOrderForNonCustomer(order);
-    req.io.emit('order_status_update', publicOrder);
-    req.io.emit('order_status_updated', publicOrder);
-    req.io.emit('global_order_update', publicOrder);
+    const riderPublicOrder = sanitizeOrderForNonCustomer(order, { riderPreArrival: true });
+    safeEmitToRoom(req.io, `order_${order.orderId}`, 'order_status_updated', publicOrder);
+    safeEmitToRoom(req.io, `order_${order.orderId}`, 'order_status_update', publicOrder);
+    if (order.restaurantId) {
+      safeEmitToRoom(req.io, `restaurant_${order.restaurantId}`, 'order_status_updated', publicOrder);
+    }
+    if (order.targetedRiderId) {
+      safeEmitToRoom(req.io, `rider_${order.targetedRiderId}`, 'new_order_available_rider', riderPublicOrder);
+    }
+    safeEmitToRoom(req.io, 'riders_approved', 'new_order_available_rider', riderPublicOrder);
+    safeEmitToRoom(req.io, 'admin_room', 'order_status_updated', publicOrder);
   }
 
   return res.json({
     success: true,
     message: 'Trip passed to next available rider in radar network',
-    order: sanitizeOrderForNonCustomer(order)
+    order: sanitizeOrderForNonCustomer(order, { riderPreArrival: true })
   });
 }
 
@@ -1281,7 +1769,7 @@ function riderAcceptOrder(req, res) {
     });
   }
 
-  const order = db.orders.find(o => o.orderId === orderId);
+  const order = findOrderByAnyId(db.orders, orderId);
   if (!order) {
     return res.status(404).json({ success: false, message: 'Order not found' });
   }
@@ -1324,7 +1812,7 @@ function riderAcceptOrder(req, res) {
       success: true,
       message: `Order is already assigned to Delivery Partner ${existingAssigned.permanentRiderId}`,
       isDuplicate: true,
-      order: sanitizeOrderForNonCustomer(order)
+      order: sanitizeOrderForNonCustomer(order, { riderPreArrival: !isRiderArrivedForVisibility(order) })
     });
   }
 
@@ -1338,10 +1826,57 @@ function riderAcceptOrder(req, res) {
     return res.status(404).json({ success: false, message: 'Rider not found' });
   }
 
-  rider.kycStatus = 'APPROVED';
+  // 1. Blocked Rider Enforcement: Blocked riders cannot accept orders
+  if (rider.isBlocked) {
+    return res.status(403).json({
+      success: false,
+      message: 'Access denied: Blocked delivery partners cannot accept orders.'
+    });
+  }
+
+  // 2. KYC Approval Guard: Only Admin-approved riders can accept orders
+  if (rider.kycStatus !== 'APPROVED') {
+    return res.status(403).json({
+      success: false,
+      message: 'Access denied: Delivery partner KYC must be approved by Admin before accepting orders.'
+    });
+  }
+
   if (!rider.permanentRiderId) {
     rider.permanentRiderId = generatePermanentRiderId(rider.name || 'Rider');
   }
+
+  // Enforce 45-second offer expiration if an offer timestamp was issued to this rider
+  const callerOfferKey = rider.permanentRiderId || rider.userId || rider.phone;
+  const issuedOfferExpiry = (order.riderOfferExpiries && callerOfferKey && order.riderOfferExpiries[callerOfferKey] !== undefined)
+    ? Number(order.riderOfferExpiries[callerOfferKey])
+    : ((order.targetedRiderId === rider.userId || (rider.permanentRiderId && order.targetedRiderPermanentId === rider.permanentRiderId)) && order.targetedRiderExpiresAt
+        ? Number(order.targetedRiderExpiresAt)
+        : null);
+  if (issuedOfferExpiry && Number.isFinite(issuedOfferExpiry) && Date.now() > issuedOfferExpiry) {
+    return res.status(409).json({
+      success: false,
+      code: 'OFFER_EXPIRED',
+      message: 'Order offer has expired (45-second acceptance window elapsed).'
+    });
+  }
+
+  // Enrich restaurant coordinates from DB if missing on order
+  const restaurantsMap = {};
+  (db.restaurants || []).forEach(r => { restaurantsMap[r.id] = r; });
+  enrichOrderRestaurantDetails(order, restaurantsMap);
+
+  // Server-authoritative 2-leg Haversine distance & payout (NEVER trust client-supplied distance/payout)
+  const rawRiderLat = req.body.riderLat !== undefined ? req.body.riderLat : req.body.latitude;
+  const rawRiderLng = req.body.riderLng !== undefined ? req.body.riderLng : req.body.longitude;
+  const effRiderLat = isValidLatLng(rawRiderLat, rawRiderLng)
+    ? Number(rawRiderLat)
+    : (isValidLatLng(rider.lastLat, rider.lastLng) ? Number(rider.lastLat) : null);
+  const effRiderLng = isValidLatLng(rawRiderLat, rawRiderLng)
+    ? Number(rawRiderLng)
+    : (isValidLatLng(rider.lastLat, rider.lastLng) ? Number(rider.lastLng) : null);
+
+  const preview = computeServerRiderTripPreview(order, effRiderLat, effRiderLng, db.settings || {});
 
   order.assignedRider = {
     userId: rider.userId,
@@ -1354,70 +1889,50 @@ function riderAcceptOrder(req, res) {
   order.acceptedByRiderAt = new Date().toISOString();
   order.riderArrivedAtRestaurant = false;
   order.foodHandedOver = false;
+  order.targetedRiderId = null;
+  order.targetedRiderName = null;
+  order.targetedRiderPermanentId = null;
+  order.targetedRiderExpiresAt = null;
 
   // Clear any prior tracking session for clean start with new assigned rider
   trackingManager.clearLocation(orderId, 'REASSIGNED');
 
-  // Real 2-Leg Dynamic Distance Calculation: (Rider -> Restaurant) + (Restaurant -> Customer)
-  const riderLat = req.body.riderLat || req.body.latitude;
-  const riderLng = req.body.riderLng || req.body.longitude;
-  let pickupKm = 1.5;
-  if (riderLat && riderLng && order.restaurantLat && order.restaurantLng) {
-    pickupKm = calculateHaversineDistanceKm(
-      parseFloat(riderLat),
-      parseFloat(riderLng),
-      parseFloat(order.restaurantLat),
-      parseFloat(order.restaurantLng)
-    );
-  } else if (req.body.pickupDistanceKm && !isNaN(parseFloat(req.body.pickupDistanceKm))) {
-    pickupKm = parseFloat(req.body.pickupDistanceKm);
-  }
-
-  let deliveryKm = order.distanceKm || 2.5;
-  if (order.restaurantLat && order.restaurantLng && order.customerLat && order.customerLng) {
-    deliveryKm = calculateHaversineDistanceKm(
-      parseFloat(order.restaurantLat),
-      parseFloat(order.restaurantLng),
-      parseFloat(order.customerLat),
-      parseFloat(order.customerLng)
-    );
-  } else if (req.body.deliveryDistanceKm && !isNaN(parseFloat(req.body.deliveryDistanceKm))) {
-    deliveryKm = parseFloat(req.body.deliveryDistanceKm);
-  }
-
-  const totalTripKm = Math.round((pickupKm + deliveryKm) * 10) / 10;
-  const settings = db.settings || {};
-  const perKmRate = parseFloat(settings.riderPerKmRate !== undefined ? settings.riderPerKmRate : 12.00);
-  const incentiveActive = settings.riderIncentiveActive !== false;
-  const incentiveBonus = incentiveActive ? parseFloat(settings.riderIncentiveBonus !== undefined ? settings.riderIncentiveBonus : 15.00) : 0;
-  const distPay = Math.round(totalTripKm * perKmRate * 100) / 100;
-  const finalPayout = Math.round((distPay + incentiveBonus) * 100) / 100;
-
   order.financials = order.financials || {};
-  order.financials.pickupDistanceKm = pickupKm;
-  order.financials.deliveryDistanceKm = deliveryKm;
-  order.financials.totalDistanceKm = totalTripKm;
-  order.financials.distanceKm = totalTripKm;
-  order.financials.riderPerKmRate = perKmRate;
-  order.financials.riderDistancePay = distPay;
-  order.financials.riderIncentive = incentiveBonus;
-  order.financials.riderIncentiveActive = incentiveActive;
-  order.financials.riderPayout = finalPayout;
-  order.distanceKm = totalTripKm;
+  order.financials.pickupDistanceKm = preview.pickupKm;
+  order.financials.deliveryDistanceKm = preview.deliveryKm;
+  order.financials.totalDistanceKm = preview.totalTripKm;
+  order.financials.distanceKm = preview.totalTripKm;
+  order.financials.riderPerKmRate = preview.perKmRate;
+  order.financials.riderDistancePay = preview.distPay;
+  order.financials.riderIncentive = preview.incentiveBonus;
+  order.financials.riderIncentiveActive = preview.incentiveActive;
+  order.financials.riderPayout = preview.finalPayout;
+  order.distanceKm = preview.totalTripKm;
 
   writeDb(db);
 
   if (req.io) {
     const publicOrder = sanitizeOrderForNonCustomer(order);
-    req.io.emit('order_status_update', publicOrder);
-    req.io.emit('order_status_updated', publicOrder);
-    req.io.emit('global_order_update', publicOrder);
+    const riderPublicOrder = sanitizeOrderForNonCustomer(order, { riderPreArrival: !isRiderArrivedForVisibility(order) });
+    safeEmitToRoom(req.io, `order_${order.orderId}`, 'order_status_updated', publicOrder);
+    safeEmitToRoom(req.io, `order_${order.orderId}`, 'order_status_update', publicOrder);
+    if (order.restaurantId) {
+      safeEmitToRoom(req.io, `restaurant_${order.restaurantId}`, 'order_status_updated', publicOrder);
+    }
+    if (order.assignedRider && order.assignedRider.userId) {
+      safeEmitToRoom(req.io, `rider_${order.assignedRider.userId}`, 'order_status_updated', riderPublicOrder);
+    }
+    if (order.assignedRider && order.assignedRider.permanentRiderId) {
+      safeEmitToRoom(req.io, `rider_${order.assignedRider.permanentRiderId}`, 'order_status_updated', riderPublicOrder);
+    }
+    safeEmitToRoom(req.io, 'riders_approved', 'order_taken', { orderId: order.orderId });
+    safeEmitToRoom(req.io, 'admin_room', 'order_status_updated', publicOrder);
   }
 
   return res.json({
     success: true,
     message: `Order assigned to Delivery Partner ${rider.permanentRiderId}`,
-    order: sanitizeOrderForNonCustomer(order)
+    order: sanitizeOrderForNonCustomer(order, { riderPreArrival: !isRiderArrivedForVisibility(order) })
   });
 }
 
@@ -1447,7 +1962,7 @@ function riderArriveRestaurant(req, res) {
     });
   }
 
-  const order = db.orders.find(o => o.orderId === orderId);
+  const order = findOrderByAnyId(db.orders, orderId);
   if (!order) {
     return res.status(404).json({ success: false, message: 'Order not found' });
   }
@@ -1510,9 +2025,18 @@ function riderArriveRestaurant(req, res) {
 
   if (req.io) {
     const publicOrder = sanitizeOrderForNonCustomer(order);
-    req.io.emit('order_status_update', publicOrder);
-    req.io.emit('order_status_updated', publicOrder);
-    req.io.emit('global_order_update', publicOrder);
+    safeEmitToRoom(req.io, `order_${order.orderId}`, 'order_status_updated', publicOrder);
+    safeEmitToRoom(req.io, `order_${order.orderId}`, 'order_status_update', publicOrder);
+    if (order.restaurantId) {
+      safeEmitToRoom(req.io, `restaurant_${order.restaurantId}`, 'order_status_updated', publicOrder);
+    }
+    if (order.assignedRider && order.assignedRider.userId) {
+      safeEmitToRoom(req.io, `rider_${order.assignedRider.userId}`, 'order_status_updated', publicOrder);
+    }
+    if (order.assignedRider && order.assignedRider.permanentRiderId) {
+      safeEmitToRoom(req.io, `rider_${order.assignedRider.permanentRiderId}`, 'order_status_updated', publicOrder);
+    }
+    safeEmitToRoom(req.io, 'admin_room', 'order_status_updated', publicOrder);
   }
 
   return res.json({
@@ -1547,7 +2071,7 @@ function restaurantConfirmHandover(req, res) {
     });
   }
 
-  const order = db.orders.find(o => o.orderId === orderId);
+  const order = findOrderByAnyId(db.orders, orderId);
   if (!order) {
     return res.status(404).json({ success: false, message: 'Order not found' });
   }
@@ -1603,9 +2127,18 @@ function restaurantConfirmHandover(req, res) {
 
   if (req.io) {
     const publicOrder = sanitizeOrderForNonCustomer(order);
-    req.io.emit('order_status_update', publicOrder);
-    req.io.emit('order_status_updated', publicOrder);
-    req.io.emit('global_order_update', publicOrder);
+    safeEmitToRoom(req.io, `order_${order.orderId}`, 'order_status_updated', publicOrder);
+    safeEmitToRoom(req.io, `order_${order.orderId}`, 'order_status_update', publicOrder);
+    if (order.restaurantId) {
+      safeEmitToRoom(req.io, `restaurant_${order.restaurantId}`, 'order_status_updated', publicOrder);
+    }
+    if (order.assignedRider && order.assignedRider.userId) {
+      safeEmitToRoom(req.io, `rider_${order.assignedRider.userId}`, 'order_status_updated', publicOrder);
+    }
+    if (order.assignedRider && order.assignedRider.permanentRiderId) {
+      safeEmitToRoom(req.io, `rider_${order.assignedRider.permanentRiderId}`, 'order_status_updated', publicOrder);
+    }
+    safeEmitToRoom(req.io, 'admin_room', 'order_status_updated', publicOrder);
   }
 
   return res.json({
@@ -1640,7 +2173,7 @@ function riderPickupOrder(req, res) {
     });
   }
 
-  const order = db.orders.find(o => o.orderId === orderId);
+  const order = findOrderByAnyId(db.orders, orderId);
   if (!order) {
     return res.status(404).json({ success: false, message: 'Order not found' });
   }
@@ -1703,9 +2236,18 @@ function riderPickupOrder(req, res) {
 
   if (req.io) {
     const publicOrder = sanitizeOrderForNonCustomer(order);
-    req.io.emit('order_status_update', publicOrder);
-    req.io.emit('order_status_updated', publicOrder);
-    req.io.emit('global_order_update', publicOrder);
+    safeEmitToRoom(req.io, `order_${order.orderId}`, 'order_status_updated', publicOrder);
+    safeEmitToRoom(req.io, `order_${order.orderId}`, 'order_status_update', publicOrder);
+    if (order.restaurantId) {
+      safeEmitToRoom(req.io, `restaurant_${order.restaurantId}`, 'order_status_updated', publicOrder);
+    }
+    if (order.assignedRider && order.assignedRider.userId) {
+      safeEmitToRoom(req.io, `rider_${order.assignedRider.userId}`, 'order_status_updated', publicOrder);
+    }
+    if (order.assignedRider && order.assignedRider.permanentRiderId) {
+      safeEmitToRoom(req.io, `rider_${order.assignedRider.permanentRiderId}`, 'order_status_updated', publicOrder);
+    }
+    safeEmitToRoom(req.io, 'admin_room', 'order_status_updated', publicOrder);
   }
 
   return res.json({
@@ -1720,11 +2262,35 @@ function riderPickupOrder(req, res) {
  */
 async function generateCodQr(req, res) {
   try {
-    const { orderId } = req.body;
+    const { orderId } = req.body || {};
+    if (!orderId) {
+      return res.status(400).json({ success: false, message: 'orderId is required' });
+    }
     const db = readDb();
-    const order = db.orders.find(o => o.orderId === orderId);
+    const auth = authenticateCaller(req, db);
+    if (!auth) {
+      return res.status(401).json({
+        success: false,
+        message: 'Authentication required: Please log in to generate COD payment QR.'
+      });
+    }
+    if (auth.role !== 'admin' && auth.role !== 'rider') {
+      return res.status(403).json({
+        success: false,
+        message: 'Access denied: Only assigned delivery partners or admins can generate COD payment QR.'
+      });
+    }
+
+    const order = findOrderByAnyId(db.orders, orderId);
     if (!order) {
       return res.status(404).json({ success: false, message: 'Order not found' });
+    }
+
+    if (auth.role === 'rider' && !isAssignedRiderForOrder(auth, order, db)) {
+      return res.status(403).json({
+        success: false,
+        message: 'Access denied: You are not assigned to this order.'
+      });
     }
 
     const totalPaid = (order.financials && typeof order.financials.customerTotalPaid === 'number' && !isNaN(order.financials.customerTotalPaid))
@@ -1831,11 +2397,40 @@ async function generateCodQr(req, res) {
  */
 async function checkCodQrPayment(req, res) {
   try {
-    const { orderId } = req.body;
+    const { orderId } = req.body || {};
+    if (!orderId) {
+      return res.status(400).json({ success: false, message: 'orderId is required' });
+    }
     const db = readDb();
-    const order = db.orders.find(o => o.orderId === orderId);
+    const auth = authenticateCaller(req, db);
+    if (!auth) {
+      return res.status(401).json({
+        success: false,
+        message: 'Authentication required: Please log in to check COD payment status.'
+      });
+    }
+    if (!['admin', 'rider', 'customer'].includes(auth.role)) {
+      return res.status(403).json({
+        success: false,
+        message: 'Access denied: Unauthorized role for COD payment check.'
+      });
+    }
+
+    const order = findOrderByAnyId(db.orders, orderId);
     if (!order) {
       return res.status(404).json({ success: false, message: 'Order not found' });
+    }
+
+    const isAuthorized =
+      auth.role === 'admin' ||
+      (auth.role === 'rider' && isAssignedRiderForOrder(auth, order, db)) ||
+      (auth.role === 'customer' && isCustomerOwnerOfOrder(auth, order));
+
+    if (!isAuthorized) {
+      return res.status(403).json({
+        success: false,
+        message: 'Access denied: You do not have permission to check payment status for this order.'
+      });
     }
 
     if (order.paymentStatus === 'PAID_ONLINE_COD' || order.paymentStatus === 'PAID') {
@@ -1864,15 +2459,20 @@ async function checkCodQrPayment(req, res) {
       writeDb(db);
 
       if (req.io) {
-        req.io.to(`order_${order.orderId}`).emit('cod_payment_success', {
+        safeEmitToRoom(req.io, `order_${order.orderId}`, 'cod_payment_success', {
           orderId: order.orderId,
           amount: (order.financials && order.financials.customerTotalPaid) || 0
         });
-        req.io.emit('cod_payment_success', {
+        if (order.assignedRider && order.assignedRider.userId) {
+          safeEmitToRoom(req.io, `rider_${order.assignedRider.userId}`, 'cod_payment_success', {
+            orderId: order.orderId,
+            amount: (order.financials && order.financials.customerTotalPaid) || 0
+          });
+        }
+        safeEmitToRoom(req.io, 'admin_room', 'cod_payment_success', {
           orderId: order.orderId,
           amount: (order.financials && order.financials.customerTotalPaid) || 0
         });
-        req.io.emit('global_order_update', order);
       }
 
       return res.json({
@@ -1904,7 +2504,7 @@ async function checkCodQrPayment(req, res) {
  * Strict Protections:
  * - 4-digit exact OTP match (crypto/constant-time compare)
  * - Assigned rider identity authentication (prevents rider impersonation)
- * - Persistent 15-minute lockout after 5 failed attempts
+ * - Persistent 60-second lockout after 5 failed attempts
  * - Idempotency & Replay attack defense (rejects already DELIVERED orders)
  * - Status gating (must be in transit/pickup)
  * - Atomic financial transaction (single wallet credit/debit)
@@ -1916,7 +2516,7 @@ function completeDelivery(req, res) {
   }
 
   const db = readDb();
-  const order = db.orders.find(o => o.orderId === orderId);
+  const order = findOrderByAnyId(db.orders, orderId);
   if (!order) {
     return res.status(404).json({ success: false, message: 'Order not found' });
   }
@@ -1926,6 +2526,13 @@ function completeDelivery(req, res) {
     return res.status(409).json({
       success: false,
       message: 'Order has already been delivered and completed. Duplicate requests rejected.',
+      order: sanitizeOrderForNonCustomer(order)
+    });
+  }
+  if (order.orderStatus === 'CANCELLED') {
+    return res.status(409).json({
+      success: false,
+      message: 'Order has been cancelled and delivery cannot be completed.',
       order: sanitizeOrderForNonCustomer(order)
     });
   }
@@ -1987,17 +2594,28 @@ function completeDelivery(req, res) {
     }
   }
 
-  // 4. Brute-Force Rate Limiting & 15-Minute Lockout
+  // 4. Brute-Force Rate Limiting & Exact 60-Second Lockout
+  const OTP_LOCKOUT_SECONDS = 60;
+  const OTP_LOCKOUT_MS = OTP_LOCKOUT_SECONDS * 1000;
   const now = Date.now();
   if (order.otpLockUntil && now < order.otpLockUntil) {
-    const remainingSec = Math.ceil((order.otpLockUntil - now) / 1000);
-    const remainingMin = Math.ceil(remainingSec / 60);
+    const remainingSec = Math.max(1, Math.ceil((order.otpLockUntil - now) / 1000));
     return res.status(429).json({
       success: false,
-      message: `Too many wrong OTP attempts! Order delivery is locked. Please try again after ${remainingMin} minute(s).`,
+      message: `Too many wrong OTP attempts! Order delivery is locked. Please wait ${remainingSec}s before retrying.`,
       retryAfterSeconds: remainingSec,
+      otpLockUntil: order.otpLockUntil,
+      serverTime: now,
+      lockoutDurationSeconds: OTP_LOCKOUT_SECONDS,
+      attemptsRemaining: 0,
       isLocked: true
     });
+  }
+
+  // If a prior lockout expired, reset failed attempt counter cleanly for the next window
+  if (order.otpLockUntil && now >= order.otpLockUntil) {
+    order.otpFailedAttempts = 0;
+    order.otpLockUntil = null;
   }
 
   // 5. Strict 4-Digit OTP Format & Verification
@@ -2017,28 +2635,60 @@ function completeDelivery(req, res) {
   }
 
   const expectedOtp = String(order.deliveryOtp || '').trim();
-  if (!expectedOtp || rawOtp !== expectedOtp) {
+  const isValidExpectedOtp = /^\d{4}$/.test(expectedOtp);
+  const otpMatches = isValidExpectedOtp &&
+    rawOtp.length === expectedOtp.length &&
+    crypto.timingSafeEqual(Buffer.from(rawOtp, 'utf8'), Buffer.from(expectedOtp, 'utf8'));
+
+  if (!otpMatches) {
     order.otpFailedAttempts = (order.otpFailedAttempts || 0) + 1;
     const maxAttempts = 5;
-    if (order.otpFailedAttempts >= maxAttempts) {
-      order.otpLockUntil = now + (15 * 60 * 1000); // 15-minute lockout
+    const isNowLocked = order.otpFailedAttempts >= maxAttempts;
+    if (isNowLocked) {
+      order.otpLockUntil = now + OTP_LOCKOUT_MS; // Exactly 60-second lockout
     }
     writeDb(db);
 
     const attemptsLeft = Math.max(0, maxAttempts - order.otpFailedAttempts);
+    const retryAfterSeconds = isNowLocked ? OTP_LOCKOUT_SECONDS : 0;
     return res.status(400).json({
       success: false,
-      message: order.otpFailedAttempts >= maxAttempts
-        ? 'Maximum wrong OTP attempts reached (5/5). Order delivery locked for 15 minutes!'
+      message: isNowLocked
+        ? 'Maximum wrong OTP attempts reached (5/5). Order delivery locked for 60 seconds!'
         : `Invalid Delivery OTP! (${order.otpFailedAttempts}/${maxAttempts} attempts used). Ask customer for correct 4-digit code.`,
       attemptsRemaining: attemptsLeft,
-      isLocked: order.otpFailedAttempts >= maxAttempts
+      otpFailedAttempts: order.otpFailedAttempts,
+      maxAttempts,
+      isLocked: isNowLocked,
+      otpLockUntil: isNowLocked ? order.otpLockUntil : null,
+      retryAfterSeconds,
+      lockoutDurationSeconds: OTP_LOCKOUT_SECONDS,
+      serverTime: now
+    });
+  }
+
+  // 5b. Payment integrity guard: do not let COD orders bypass cash settlement as ONLINE_QR unless QR payment is confirmed
+  const isCodOrder = String(order.paymentMethod || '').toUpperCase() === 'COD';
+  const isQrPaymentConfirmed = ['PAID_ONLINE_COD', 'PAID_ONLINE_QR', 'PAID'].includes(String(order.paymentStatus || '').toUpperCase());
+  if (isCodOrder && paymentType === 'ONLINE_QR' && !isQrPaymentConfirmed) {
+    return res.status(400).json({
+      success: false,
+      message: 'Razorpay QR payment is not confirmed for this COD order yet. Collect cash or verify QR payment first.'
+    });
+  }
+  if (String(order.paymentMethod || '').toUpperCase() === 'ONLINE' && String(order.paymentStatus || '').toUpperCase() === 'PAYMENT_PENDING') {
+    return res.status(400).json({
+      success: false,
+      message: 'Online payment is pending and has not been verified yet.'
     });
   }
 
   // 6. OTP Verified! Reset attempt counters & atomically transition state
   order.otpFailedAttempts = 0;
   order.otpLockUntil = null;
+  order.otpVerified = true;
+  order.otpVerifiedAt = new Date().toISOString();
+  order.otpVerifiedBy = auth.permanentRiderId || auth.userId || auth.phone || 'rider';
   order.orderStatus = 'DELIVERED';
   order.deliveredAt = new Date().toISOString();
   if (deliveryProofPhoto) {
@@ -2051,9 +2701,8 @@ function completeDelivery(req, res) {
   const totalOrderPaid = (order.financials && order.financials.customerTotalPaid) || 0;
   const payout = (order.financials && order.financials.riderPayout) || 40;
 
-  // Credit/Debit rider wallet
+  // Credit/Debit assigned rider wallet strictly from order.assignedRider (never trust req.body.riderUserId)
   const rider = findOrEnsureRider(db, {
-    riderUserId,
     permanentRiderId: assigned.permanentRiderId,
     riderId: assigned.userId,
     riderPhone: assigned.phone
@@ -2107,9 +2756,18 @@ function completeDelivery(req, res) {
 
   if (req.io) {
     const publicOrder = sanitizeOrderForNonCustomer(order);
-    req.io.emit('order_status_update', publicOrder);
-    req.io.emit('order_status_updated', publicOrder);
-    req.io.emit('global_order_update', publicOrder);
+    safeEmitToRoom(req.io, `order_${order.orderId}`, 'order_status_updated', publicOrder);
+    safeEmitToRoom(req.io, `order_${order.orderId}`, 'order_status_update', publicOrder);
+    if (order.restaurantId) {
+      safeEmitToRoom(req.io, `restaurant_${order.restaurantId}`, 'order_status_updated', publicOrder);
+    }
+    if (order.assignedRider && order.assignedRider.userId) {
+      safeEmitToRoom(req.io, `rider_${order.assignedRider.userId}`, 'order_status_updated', publicOrder);
+    }
+    if (order.assignedRider && order.assignedRider.permanentRiderId) {
+      safeEmitToRoom(req.io, `rider_${order.assignedRider.permanentRiderId}`, 'order_status_updated', publicOrder);
+    }
+    safeEmitToRoom(req.io, 'admin_room', 'order_status_updated', publicOrder);
   }
 
   return res.json({
@@ -2136,14 +2794,55 @@ function verifyDeliveryOtp(req, res) {
  */
 function updateRiderLocation(req, res) {
   try {
-    const { orderId, riderUserId, riderId, latitude, longitude } = req.body;
-    const effectiveRiderId = riderUserId || riderId;
+    const db = readDb();
+    const auth = authenticateCaller(req, db);
+    if (!auth) {
+      return res.status(401).json({
+        success: false,
+        message: 'Authentication required: You must provide a valid verified token.'
+      });
+    }
+    if (auth.role !== 'rider' && auth.role !== 'admin') {
+      return res.status(403).json({
+        success: false,
+        message: 'Access denied: Only authorized delivery partners or admin can update rider location.'
+      });
+    }
+
+    const { orderId, riderUserId, riderId, latitude, longitude } = req.body || {};
+    if (!orderId) {
+      return res.status(400).json({ success: false, message: 'orderId is required' });
+    }
     if (latitude === undefined || longitude === undefined) {
       return res.status(400).json({ success: false, message: 'Latitude and Longitude required' });
     }
 
+    const order = findOrderByAnyId(db.orders, orderId);
+    if (!order) {
+      return res.status(404).json({ success: false, message: `Order #${orderId} not found` });
+    }
+    if (!order.assignedRider) {
+      return res.status(400).json({ success: false, message: 'No delivery partner assigned to this order yet' });
+    }
+
+    let effectiveRiderId = '';
+    if (auth.role === 'rider') {
+      if (!isAssignedRiderForOrder(auth, order, db)) {
+        return res.status(403).json({
+          success: false,
+          message: 'Unauthorized: You are not the assigned delivery partner for this order'
+        });
+      }
+      // Derive rider identity strictly from verified token, never from request body
+      effectiveRiderId = auth.permanentRiderId || auth.userId || auth.phone || '';
+    } else {
+      // Admin: use explicitly supplied riderId if provided, otherwise fall back to order's assigned rider
+      const requestedRiderId = String(riderUserId || riderId || '').trim();
+      effectiveRiderId = requestedRiderId || order.assignedRider.permanentRiderId || order.assignedRider.userId || order.assignedRider.phone || '';
+    }
+
     const result = trackingManager.updateLocation({
-      orderId,
+      orderId: order.orderId,
       riderId: effectiveRiderId,
       latitude,
       longitude,
@@ -2151,7 +2850,7 @@ function updateRiderLocation(req, res) {
     });
 
     if (!result.success) {
-      return res.status(400).json(result);
+      return res.status(result.status || 400).json(result);
     }
 
     return res.json({
@@ -2165,13 +2864,39 @@ function updateRiderLocation(req, res) {
 }
 
 function cancelUnpaidOrder(req, res) {
-  const { orderId } = req.body;
+  const { orderId } = req.body || {};
   if (!orderId) {
     return res.status(400).json({ success: false, message: 'orderId is required' });
   }
   const db = readDb();
-  const idx = db.orders.findIndex(o => o.orderId === orderId && (o.orderStatus === 'PENDING_PAYMENT' || o.paymentStatus === 'PAYMENT_PENDING'));
-  if (idx !== -1) {
+  const auth = authenticateCaller(req, db);
+  if (!auth) {
+    return res.status(401).json({
+      success: false,
+      message: 'Authentication required: Please log in to cancel an unpaid order.'
+    });
+  }
+  if (auth.role !== 'admin' && auth.role !== 'customer') {
+    return res.status(403).json({
+      success: false,
+      message: 'Access denied: Only the owning customer or admin can cancel an unpaid order.'
+    });
+  }
+
+  const idx = db.orders.findIndex(o => o.orderId === orderId);
+  if (idx === -1) {
+    return res.status(404).json({ success: false, message: 'Order not found' });
+  }
+
+  const order = db.orders[idx];
+  if (auth.role !== 'admin' && !isCustomerOwnerOfOrder(auth, order)) {
+    return res.status(403).json({
+      success: false,
+      message: 'Access denied: You do not have permission to cancel another customer\'s order.'
+    });
+  }
+
+  if (order.orderStatus === 'PENDING_PAYMENT' || order.paymentStatus === 'PAYMENT_PENDING') {
     trackingManager.clearLocation(orderId, 'CANCELLED');
     db.orders.splice(idx, 1);
     writeDb(db);
@@ -2196,5 +2921,9 @@ module.exports = {
   updateRiderLocation,
   generateCodQr,
   checkCodQrPayment,
-  cancelUnpaidOrder
+  cancelUnpaidOrder,
+  dispatchRadarRider,
+  findOrEnsureRider,
+  authenticateCaller,
+  isCustomerOwnerOfOrder
 };

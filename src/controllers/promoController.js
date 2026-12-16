@@ -1,4 +1,32 @@
+const jwt = require('jsonwebtoken');
 const { readDb, writeDb } = require('../models/db');
+const { getJwtSecret } = require('../config/jwt');
+const sessionManager = require('../services/sessionManager');
+
+function authenticateOptionalPromoCaller(req) {
+  const authHeader = (req.headers && (req.headers['authorization'] || req.headers['x-auth-token'] || req.headers['x-session-token'])) || '';
+  const token = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : authHeader.trim();
+  if (!token) return null;
+
+  const ADMIN_SECRET = process.env.ADMIN_SECRET_KEY;
+  if (ADMIN_SECRET && token === ADMIN_SECRET) {
+    return { role: 'admin', id: 'usr_admin_master' };
+  }
+
+  try {
+    const decoded = jwt.verify(token, getJwtSecret());
+    if (!decoded || sessionManager.isTokenRevoked(token, decoded)) return null;
+    return decoded;
+  } catch (_) {
+    return null;
+  }
+}
+
+function sanitizePromoForPublic(promo) {
+  if (!promo || typeof promo !== 'object') return promo;
+  const { usedBy, ...publicPromo } = promo;
+  return publicPromo;
+}
 
 /**
  * Admin creates & broadcasts a promo code
@@ -77,7 +105,9 @@ function broadcastPromoCode(req, res) {
 function getActivePromoCodes(req, res) {
   try {
     const db = readDb();
-    const active = (db.promocodes || []).filter(p => p.active !== false);
+    const active = (db.promocodes || [])
+      .filter(p => p.active !== false)
+      .map(sanitizePromoForPublic);
     return res.json({
       success: true,
       promocodes: active
@@ -107,14 +137,28 @@ function getAllPromoCodesAdmin(req, res) {
  */
 function applyPromoCode(req, res) {
   try {
-    const { code, customerPhone, customerEmail, cartTotal = 0 } = req.body;
+    const { code, customerPhone, customerEmail, cartTotal = 0 } = req.body || {};
     if (!code) {
       return res.status(400).json({ success: false, message: 'Promocode enter kijiye!' });
     }
 
     const cleanCode = code.toString().trim().toUpperCase();
-    const userIdentifier = (customerPhone || customerEmail || 'guest_user').toString().trim();
     const total = parseFloat(cartTotal) || 0;
+    const auth = authenticateOptionalPromoCaller(req);
+
+    // Reject authenticated callers probing another customer's phone or email
+    if (auth && auth.role !== 'admin') {
+      const reqPhone = customerPhone ? String(customerPhone).replace(/\D/g, '').slice(-10) : '';
+      const authPhone = auth.phone ? String(auth.phone).replace(/\D/g, '').slice(-10) : '';
+      const reqEmail = customerEmail ? String(customerEmail).trim().toLowerCase() : '';
+      const authEmail = auth.email ? String(auth.email).trim().toLowerCase() : '';
+      if (reqPhone && authPhone && reqPhone !== authPhone) {
+        return res.status(403).json({ success: false, message: 'Forbidden: Cannot check promo eligibility for another customer.' });
+      }
+      if (reqEmail && authEmail && reqEmail !== authEmail) {
+        return res.status(403).json({ success: false, message: 'Forbidden: Cannot check promo eligibility for another customer.' });
+      }
+    }
 
     const db = readDb();
     const promo = (db.promocodes || []).find(p => p.code === cleanCode && p.active !== false);
@@ -123,12 +167,31 @@ function applyPromoCode(req, res) {
       return res.status(404).json({ success: false, message: 'Promocode galat hai ya expire ho chuka hai!' });
     }
 
-    // Check single-use restriction per customer
-    if (promo.usedBy && userIdentifier !== 'guest_user' && promo.usedBy.includes(userIdentifier)) {
-      return res.status(400).json({
-        success: false,
-        message: `Aap yeh promocode '${cleanCode}' pehle hi 1 baar use kar chuke hain! Yeh single-use offer hai.`
+    // Bind single-use check strictly to authenticated customer identity (never unverified body phone/email)
+    if (auth && promo.usedBy && Array.isArray(promo.usedBy)) {
+      const authIdentifiers = new Set();
+      if (auth.role === 'admin') {
+        if (customerPhone) authIdentifiers.add(String(customerPhone).trim());
+        if (customerEmail) authIdentifiers.add(String(customerEmail).trim().toLowerCase());
+      } else {
+        const cleanAuthPhone = auth.phone ? String(auth.phone).replace(/\D/g, '').slice(-10) : '';
+        if (cleanAuthPhone) authIdentifiers.add(cleanAuthPhone);
+        if (auth.email) authIdentifiers.add(String(auth.email).trim().toLowerCase());
+        if (auth.id) authIdentifiers.add(String(auth.id).trim());
+      }
+
+      const alreadyUsed = promo.usedBy.some(entry => {
+        const val = String(entry || '').trim();
+        const valDigits = val.replace(/\D/g, '').slice(-10);
+        return authIdentifiers.has(val) || authIdentifiers.has(val.toLowerCase()) || (valDigits && authIdentifiers.has(valDigits));
       });
+
+      if (alreadyUsed) {
+        return res.status(400).json({
+          success: false,
+          message: `Aap yeh promocode '${cleanCode}' pehle hi 1 baar use kar chuke hain! Yeh single-use offer hai.`
+        });
+      }
     }
 
     // Check minimum order restriction

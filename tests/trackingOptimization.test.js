@@ -1,3 +1,4 @@
+const { testDbFile } = require('./testDbIsolation');
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -5,7 +6,7 @@ const { readDb, writeDb } = require('../src/models/db');
 const trackingManager = require('../src/services/trackingManager');
 const orderController = require('../src/controllers/orderController');
 
-const DB_FILE = path.join(__dirname, '../data/database.json');
+const DB_FILE = testDbFile;
 
 // Helper to create mock Socket.IO instance
 function createMockIo() {
@@ -295,9 +296,20 @@ async function runTests() {
     const beforeStat = fs.statSync(DB_FILE);
     const beforeMtime = beforeStat.mtimeMs;
 
+    const jwt = require('jsonwebtoken');
+    const { getJwtSecret } = require('../src/config/jwt');
+    const riderToken = jwt.sign(
+      { id: testRiderUserId, phone: testRiderPhone, role: 'rider', permanentRiderId: testRiderId },
+      getJwtSecret(),
+      { expiresIn: '1h' }
+    );
+
     let resBody = null;
     let resStatus = 200;
     const req = {
+      headers: {
+        authorization: `Bearer ${riderToken}`
+      },
       body: {
         orderId: testOrderId,
         riderUserId: testRiderUserId,

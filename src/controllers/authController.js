@@ -6,16 +6,32 @@ const { readDb, writeDb } = require('../models/db');
 const { generatePermanentRiderId } = require('../utils/idGenerator');
 const { getJwtSecret } = require('../config/jwt');
 const sessionManager = require('../services/sessionManager');
+const { verifyFirebaseIdToken, verifyGoogleIdToken } = require('../utils/authTokenVerifier');
 
 function generateUserJwt(user) {
+  const cleanPhone = user.phone ? String(user.phone).replace(/\D/g, '').slice(-10) : '';
+  let restId = user.restaurantId || null;
+  if (!restId && user.role === 'restaurant') {
+    try {
+      const db = readDb();
+      const foundRest = (db.restaurants || []).find(r =>
+        (r.userId && r.userId === user.id) ||
+        (r.ownerId && r.ownerId === user.id) ||
+        (cleanPhone && r.phone && String(r.phone).replace(/\D/g, '').slice(-10) === cleanPhone) ||
+        (user.email && r.ownerEmail && r.ownerEmail.toLowerCase() === user.email.toLowerCase())
+      );
+      if (foundRest) restId = foundRest.id;
+    } catch (_) {}
+  }
+
   return jwt.sign(
     {
       id: user.id,
-      phone: user.phone ? String(user.phone).replace(/\D/g, '').slice(-10) : '',
+      phone: cleanPhone,
       email: user.email || '',
       role: user.role || 'customer',
       name: user.name || '',
-      restaurantId: user.restaurantId || null,
+      restaurantId: restId,
       permanentRiderId: user.permanentRiderId || null
     },
     getJwtSecret(),
@@ -23,8 +39,51 @@ function generateUserJwt(user) {
   );
 }
 
-// In-memory OTP storage with 10-minute expiry (key: phone/email, value: { otp, expiresAt, purpose })
+/**
+ * Server-side authorization check for admin role
+ * Verifies against configured master admin phone, email, or database record.
+ * Fails closed when server configuration is missing.
+ */
+function isServerAuthorizedAdmin(phone, email) {
+  const cleanPhone = phone ? String(phone).replace(/\D/g, '').slice(-10) : '';
+  const cleanEmail = email ? String(email).toLowerCase().trim() : '';
+
+  const configuredAdminPhone = process.env.ADMIN_PHONE ? String(process.env.ADMIN_PHONE).replace(/\D/g, '').slice(-10) : '';
+  const configuredAdminEmail = process.env.ADMIN_EMAIL ? String(process.env.ADMIN_EMAIL).toLowerCase().trim() : '';
+
+  // Fail closed when server configuration is missing
+  if (!configuredAdminPhone && !configuredAdminEmail) {
+    return false;
+  }
+
+  if (configuredAdminPhone && cleanPhone && cleanPhone === configuredAdminPhone) return true;
+  if (configuredAdminEmail && cleanEmail && cleanEmail === configuredAdminEmail) return true;
+  return false;
+}
+
+// In-memory OTP storage with 10-minute expiry (key: phone/email, value: { otp, expiresAt, purpose, attempts })
 const otpStore = new Map();
+const MAX_OTP_ATTEMPTS = 5;
+const PUBLIC_AUTH_ROLES = new Set(['customer', 'rider', 'restaurant']);
+
+function normalizePhone10(phone) {
+  if (phone === undefined || phone === null) return '';
+  const digits = String(phone).trim().replace(/\D/g, '');
+  return digits.length >= 10 ? digits.slice(-10) : '';
+}
+
+function sanitizeUserResponse(user) {
+  if (!user) return null;
+  return {
+    id: user.id,
+    name: user.name,
+    phone: user.phone,
+    email: user.email,
+    role: user.role,
+    restaurantId: user.restaurantId || null,
+    permanentRiderId: user.permanentRiderId || null
+  };
+}
 
 /**
  * Sets a server-side OTP bound to an identifier (phone or email).
@@ -38,7 +97,8 @@ function setServerOtp(identifier, otp, ttlMs = 10 * 60 * 1000, purpose = 'verifi
   otpStore.set(cleanId, {
     otp: String(otp).trim(),
     expiresAt: Date.now() + ttlMs,
-    purpose
+    purpose,
+    attempts: 0
   });
 }
 
@@ -48,7 +108,8 @@ function setServerOtp(identifier, otp, ttlMs = 10 * 60 * 1000, purpose = 'verifi
  * 1. Matching identifier (phone or email).
  * 2. Exact OTP match.
  * 3. Not expired.
- * 4. Single-use: atomically deleted upon verification to prevent replay attacks.
+ * 4. Retry limit (max 5 failed attempts invalidates OTP).
+ * 5. Single-use: atomically deleted upon verification to prevent replay attacks.
  */
 function verifyServerOtp(identifier, otpInput) {
   if (!identifier || !otpInput) return false;
@@ -64,12 +125,71 @@ function verifyServerOtp(identifier, otpInput) {
   }
 
   if (stored.otp !== String(otpInput).trim()) {
+    stored.attempts = (stored.attempts || 0) + 1;
+    if (stored.attempts >= MAX_OTP_ATTEMPTS) {
+      otpStore.delete(cleanId);
+    }
     return false;
   }
 
   // Atomically delete upon successful verification (single-use guarantee)
   otpStore.delete(cleanId);
   return true;
+}
+
+/**
+ * Verifies genuine server-side identity proof (OTP or cryptographically verified Firebase/Google ID token).
+ * Never trusts unsigned tokens, raw firebaseUid, or client-supplied email/phone alone.
+ */
+async function verifyAuthProof({ phone = '', email = '', otp = '', firebaseIdToken = '', googleIdToken = '' }) {
+  const cleanPhone = normalizePhone10(phone);
+  const cleanEmail = email ? String(email).toLowerCase().trim() : '';
+
+  if (firebaseIdToken) {
+    const fbRes = await verifyFirebaseIdToken(firebaseIdToken);
+    if (!fbRes.valid) {
+      return { valid: false, reason: fbRes.reason || 'Invalid Firebase ID token.' };
+    }
+    if (cleanPhone) {
+      if (fbRes.phoneNumber && fbRes.phoneNumber === cleanPhone) {
+        return { valid: true, method: 'firebase_phone', claims: fbRes };
+      }
+      if (!fbRes.phoneNumber && cleanEmail && fbRes.email && fbRes.emailVerified && fbRes.email === cleanEmail) {
+        return { valid: true, method: 'firebase_email', claims: fbRes };
+      }
+      return { valid: false, reason: 'Firebase ID token does not match the provided phone number.' };
+    }
+    if (cleanEmail) {
+      if (fbRes.email && fbRes.emailVerified && fbRes.email === cleanEmail) {
+        return { valid: true, method: 'firebase_email', claims: fbRes };
+      }
+      return { valid: false, reason: 'Firebase ID token email does not match or is unverified.' };
+    }
+    return { valid: true, method: 'firebase', claims: fbRes };
+  }
+
+  if (googleIdToken) {
+    const gRes = await verifyGoogleIdToken(googleIdToken);
+    if (!gRes.valid) {
+      return { valid: false, reason: gRes.reason || 'Invalid Google ID token.' };
+    }
+    if (cleanEmail && gRes.email !== cleanEmail) {
+      return { valid: false, reason: 'Google ID token email does not match the provided email.' };
+    }
+    return { valid: true, method: 'google', claims: gRes };
+  }
+
+  if (otp) {
+    if (cleanPhone && verifyServerOtp(cleanPhone, otp)) {
+      return { valid: true, method: 'otp_phone' };
+    }
+    if (cleanEmail && verifyServerOtp(cleanEmail, otp)) {
+      return { valid: true, method: 'otp_email' };
+    }
+    return { valid: false, reason: 'Invalid or expired OTP.' };
+  }
+
+  return { valid: false, reason: 'Verification proof required (valid OTP or verified Firebase/Google ID token).' };
 }
 
 // Google Gmail SMTP Real Transporter
@@ -116,9 +236,7 @@ async function sendEmailOtp(req, res) {
     const cleanEmail = email.toLowerCase().trim();
     // Generate 6-digit OTP
     const otp = Math.floor(100000 + Math.random() * 900000).toString();
-    const expiresAt = Date.now() + 10 * 60 * 1000; // 10 minutes
-
-    otpStore.set(cleanEmail, { otp, expiresAt, purpose });
+    setServerOtp(cleanEmail, otp, 10 * 60 * 1000, purpose);
 
     console.log(`\n======================================================`);
     console.log(`📩 [IND food Brand Email Service]`);
@@ -206,10 +324,15 @@ function verifyOtp(req, res) {
     }
 
     if (stored.otp !== cleanOtp) {
+      stored.attempts = (stored.attempts || 0) + 1;
+      if (stored.attempts >= MAX_OTP_ATTEMPTS) {
+        otpStore.delete(cleanEmail);
+        return res.status(400).json({ success: false, message: 'Zyada galat koshishon ke karan OTP cancel kar diya gaya hai. Naya OTP mangwayein.' });
+      }
       return res.status(400).json({ success: false, message: 'Galat OTP enter kiya hai! Kripya sahi OTP dalein.' });
     }
 
-    // OTP verified
+    // OTP verified (single-use)
     otpStore.delete(cleanEmail);
     return res.json({
       success: true,
@@ -221,63 +344,147 @@ function verifyOtp(req, res) {
 }
 
 /**
- * Real Register with Name, Mobile, Email, Password
+ * Real Register with Name, Mobile, Email, Password + Server-Side Verification
  */
-function registerUser(req, res) {
+async function registerUser(req, res) {
   try {
-    let { name, phone, email, password, role = 'customer' } = req.body;
+    const {
+      name,
+      phone,
+      email,
+      password,
+      role = 'customer',
+      otp = '',
+      firebaseIdToken = '',
+      googleIdToken = '',
+      idToken = ''
+    } = req.body;
+
+    const requestedRole = String(role || 'customer').trim().toLowerCase();
+    if (requestedRole === 'admin') {
+      return res.status(403).json({
+        success: false,
+        message: 'Security Violation: Admin accounts cannot be registered or accessed via public registration.'
+      });
+    }
+    if (!PUBLIC_AUTH_ROLES.has(requestedRole)) {
+      return res.status(400).json({ success: false, message: 'Invalid role specified.' });
+    }
 
     if (!name || !name.trim()) {
       return res.status(400).json({ success: false, message: 'Aapka Naam bharna zaroori hai!' });
     }
-    if (!phone || phone.toString().trim().length < 10) {
+    const cleanPhone = normalizePhone10(phone);
+    if (!cleanPhone || cleanPhone.length < 10) {
       return res.status(400).json({ success: false, message: 'Valid 10-digit mobile number zaroori hai!' });
     }
-    if (!email || !email.includes('@')) {
+    if (!email || !String(email).includes('@')) {
       return res.status(400).json({ success: false, message: 'Valid Google / Email ID zaroori hai!' });
     }
+    if (!password || typeof password !== 'string' || password.trim().length < 4) {
+      return res.status(400).json({ success: false, message: 'Kam se kam 4 characters ka Password zaroori hai!' });
+    }
 
-    const cleanEmail = email.toLowerCase().trim();
-    const cleanPhone = phone.toString().trim().replace(/\D/g, '').slice(-10);
+    const cleanEmail = String(email).toLowerCase().trim();
     const cleanName = name.trim();
+
+    // Enforce genuine server-side verification (OTP or Firebase/Google ID token)
+    const proof = await verifyAuthProof({
+      phone: cleanPhone,
+      email: cleanEmail,
+      otp,
+      firebaseIdToken: firebaseIdToken || '',
+      googleIdToken: googleIdToken || idToken || ''
+    });
+    if (!proof.valid) {
+      return res.status(401).json({
+        success: false,
+        message: proof.reason || 'Verification required: Valid OTP or verified Firebase ID token required.'
+      });
+    }
 
     const db = readDb();
     db.users = db.users || [];
     db.riders = db.riders || [];
     db.restaurants = db.restaurants || [];
 
-    const effectivePass = (password && password.length >= 4) ? password : (cleanPhone.slice(-6) || 'indfood123');
-    const salt = bcrypt.genSaltSync(10);
-    const hashedPassword = bcrypt.hashSync(effectivePass, salt);
-
-    // If already registered with this email, simply update & log in!
-    let user = db.users.find(u => u.email === cleanEmail);
-    if (user) {
-      user.name = cleanName;
-      user.phone = cleanPhone;
-      user.role = role;
-      if (password && password.length >= 4) {
-        user.password = hashedPassword;
+    // Prevent existing account overwrite / admin takeover / cross-role hijack
+    const existingUser = db.users.find(u =>
+      (u.email && u.email.toLowerCase().trim() === cleanEmail) ||
+      (cleanPhone && normalizePhone10(u.phone) === cleanPhone)
+    );
+    if (existingUser) {
+      if (existingUser.role === 'admin' || isServerAuthorizedAdmin(existingUser.phone, existingUser.email)) {
+        return res.status(403).json({
+          success: false,
+          message: 'Security Violation: Admin accounts cannot be overwritten or accessed via public registration.'
+        });
       }
-    } else {
-      user = {
-        id: `usr_${uuidv4().substring(0, 8)}`,
-        name: cleanName,
-        phone: cleanPhone,
-        email: cleanEmail,
-        password: hashedPassword,
-        role,
-        createdAt: new Date().toISOString()
-      };
-      db.users.push(user);
+      return res.status(409).json({
+        success: false,
+        message: 'Yeh Email ya Mobile Number pehle se registered hai! Kripya Login karein.'
+      });
     }
+
+    if (isServerAuthorizedAdmin(cleanPhone, cleanEmail)) {
+      return res.status(403).json({
+        success: false,
+        message: 'Security Violation: Reserved admin identity cannot be registered through public signup.'
+      });
+    }
+
+    const existingRiderByPhone = db.riders.find(r =>
+      (cleanPhone && normalizePhone10(r.phone) === cleanPhone) ||
+      (r.email && r.email.toLowerCase().trim() === cleanEmail)
+    );
+    const existingRestByPhone = db.restaurants.find(r =>
+      (cleanPhone && normalizePhone10(r.phone) === cleanPhone) ||
+      (r.ownerEmail && r.ownerEmail.toLowerCase().trim() === cleanEmail)
+    );
+
+    if (requestedRole === 'rider' && existingRestByPhone) {
+      return res.status(403).json({
+        success: false,
+        message: 'Security Violation: Account is registered as a restaurant, not as a rider.'
+      });
+    }
+    if (requestedRole === 'rider' && existingRiderByPhone) {
+      const provedPhone = proof.method === 'otp_phone' || proof.method === 'firebase_phone';
+      const matchesRiderEmail = Boolean(existingRiderByPhone.email && existingRiderByPhone.email.toLowerCase().trim() === cleanEmail);
+      if (!provedPhone && !matchesRiderEmail) {
+        return res.status(403).json({
+          success: false,
+          message: 'Security Violation: Phone number belongs to an existing rider account and requires phone verification.'
+        });
+      }
+    }
+    if (requestedRole === 'restaurant' && existingRiderByPhone) {
+      return res.status(403).json({
+        success: false,
+        message: 'Security Violation: Account is registered as a rider, not as a restaurant.'
+      });
+    }
+
+    const salt = bcrypt.genSaltSync(10);
+    const hashedPassword = bcrypt.hashSync(password, salt);
+
+    const user = {
+      id: `usr_${uuidv4().substring(0, 8)}`,
+      name: cleanName,
+      phone: cleanPhone,
+      email: cleanEmail,
+      password: hashedPassword,
+      role: requestedRole,
+      createdAt: new Date().toISOString()
+    };
+    db.users.push(user);
 
     // Role-specific setup
     let rider = null;
     let restaurant = null;
 
-    if (role === 'rider') {
-      rider = db.riders.find(r => r.userId === user.id || r.phone === cleanPhone || r.email === cleanEmail);
+    if (requestedRole === 'rider') {
+      rider = existingRiderByPhone;
       if (!rider) {
         let permId = generatePermanentRiderId(cleanName);
         while (db.riders.some(r => r.permanentRiderId === permId)) {
@@ -298,18 +505,16 @@ function registerUser(req, res) {
         };
         db.riders.push(rider);
       } else {
+        rider.userId = user.id;
         rider.phone = cleanPhone;
         rider.email = cleanEmail;
         rider.name = cleanName;
-        if (!rider.kycStatus) {
-          rider.kycStatus = 'NOT_SUBMITTED';
-        }
-        if (!rider.permanentRiderId) {
-          rider.permanentRiderId = generatePermanentRiderId(cleanName);
-        }
+        if (!rider.kycStatus) rider.kycStatus = 'NOT_SUBMITTED';
+        if (!rider.permanentRiderId) rider.permanentRiderId = generatePermanentRiderId(cleanName);
       }
-    } else if (role === 'restaurant') {
-      restaurant = db.restaurants.find(r => r.phone === cleanPhone || r.ownerEmail === cleanEmail);
+      user.permanentRiderId = rider.permanentRiderId;
+    } else if (requestedRole === 'restaurant') {
+      restaurant = existingRestByPhone;
       if (!restaurant) {
         restaurant = {
           id: `rest_${Date.now().toString(36)}`,
@@ -321,27 +526,21 @@ function registerUser(req, res) {
           latitude: (req.body.latitude && !isNaN(parseFloat(req.body.latitude))) ? parseFloat(req.body.latitude) : 23.9857,
           longitude: (req.body.longitude && !isNaN(parseFloat(req.body.longitude))) ? parseFloat(req.body.longitude) : 75.1918,
           commissionPercent: (db.settings && db.settings.defaultRestaurantCommission !== undefined) ? db.settings.defaultRestaurantCommission : 15,
+          verificationStatus: 'PENDING_APPROVAL',
+          isApproved: false,
           isActive: true,
-          isOpen: true,
+          isOpen: false,
           menu: [],
           createdAt: new Date().toISOString()
         };
         db.restaurants.push(restaurant);
-      } else {
-        if (req.body.restaurantName) restaurant.name = req.body.restaurantName;
-        if (req.body.restaurantAddress) restaurant.address = req.body.restaurantAddress;
-        if (req.body.latitude && !isNaN(parseFloat(req.body.latitude))) restaurant.latitude = parseFloat(req.body.latitude);
-        if (req.body.longitude && !isNaN(parseFloat(req.body.longitude))) restaurant.longitude = parseFloat(req.body.longitude);
-        if (!restaurant.latitude) restaurant.latitude = 23.9857;
-        if (!restaurant.longitude) restaurant.longitude = 75.1918;
-        restaurant.isActive = true;
-        if (restaurant.isOpen === undefined) restaurant.isOpen = true;
-        restaurant.phone = cleanPhone;
-        restaurant.ownerEmail = cleanEmail;
       }
+      user.restaurantId = restaurant.id;
+      restaurant.userId = user.id;
+      restaurant.ownerId = user.id;
     }
 
-    if (role === 'customer') {
+    if (requestedRole === 'customer') {
       if (req.body.address) user.address = req.body.address;
       if (req.body.latitude) user.latitude = req.body.latitude;
       if (req.body.longitude) user.longitude = req.body.longitude;
@@ -351,16 +550,10 @@ function registerUser(req, res) {
 
     return res.json({
       success: true,
-      message: role === 'rider'
+      message: requestedRole === 'rider'
         ? `Swagat hai ${user.name}! Unique Partner ID: ${rider?.permanentRiderId}`
         : `Swagat hai ${user.name}! Registration safal raha.`,
-      user: {
-        id: user.id,
-        name: user.name,
-        phone: user.phone,
-        email: user.email,
-        role: user.role
-      },
+      user: sanitizeUserResponse(user),
       rider,
       permanentRiderId: rider ? rider.permanentRiderId : null,
       restaurant,
@@ -378,68 +571,96 @@ function registerUser(req, res) {
 function loginEmail(req, res) {
   try {
     const { email, password, role = 'customer' } = req.body;
+    const requestedRole = String(role || 'customer').trim().toLowerCase();
 
-    if (!email || !email.trim()) {
+    if (requestedRole === 'admin') {
+      return res.status(403).json({
+        success: false,
+        message: 'Security Violation: Admin accounts must authenticate via dedicated /api/admin/login endpoint.'
+      });
+    }
+    if (!PUBLIC_AUTH_ROLES.has(requestedRole)) {
+      return res.status(400).json({ success: false, message: 'Invalid role specified.' });
+    }
+
+    if (!email || !String(email).trim()) {
       return res.status(400).json({ success: false, message: 'Google / Email ID bharna zaroori hai!' });
     }
-    if (!password) {
+    if (!password || typeof password !== 'string') {
       return res.status(400).json({ success: false, message: 'Password bharna zaroori hai!' });
     }
 
-    const cleanEmail = email.toLowerCase().trim();
+    const cleanIdentifier = String(email).toLowerCase().trim();
+    const cleanPhoneLookup = normalizePhone10(email);
     const db = readDb();
     db.users = db.users || [];
     db.riders = db.riders || [];
     db.restaurants = db.restaurants || [];
 
-    // Find user by email or phone
-    let user = db.users.find(u => u.email === cleanEmail || (u.phone && u.phone === cleanEmail));
+    // Strictly look up existing registered user in db.users (never synthesize unverified accounts)
+    const user = db.users.find(u =>
+      (u.email && u.email.toLowerCase().trim() === cleanIdentifier) ||
+      (cleanPhoneLookup && normalizePhone10(u.phone) === cleanPhoneLookup)
+    );
 
     if (!user) {
-      // Also check riders / restaurants directly if registered through old flow
-      const riderFound = db.riders.find(r => (r.email && r.email === cleanEmail) || (r.phone && r.phone === cleanEmail));
-      const restFound = db.restaurants.find(r => (r.ownerEmail && r.ownerEmail === cleanEmail) || (r.phone && r.phone === cleanEmail));
-
-      if (!riderFound && !restFound) {
-        return res.status(404).json({
-          success: false,
-          message: 'Yeh Email ID registered nahi hai! Kripya pehle Register karein.'
-        });
-      }
-
-      // Synthesize user account
-      const salt = bcrypt.genSaltSync(10);
-      user = {
-        id: `usr_${uuidv4().substring(0, 8)}`,
-        name: riderFound ? riderFound.name : (restFound ? restFound.name : 'User'),
-        phone: riderFound ? riderFound.phone : (restFound ? restFound.phone : '9999999999'),
-        email: cleanEmail,
-        password: bcrypt.hashSync(password, salt),
-        role: riderFound ? 'rider' : (restFound ? 'restaurant' : role),
-        createdAt: new Date().toISOString()
-      };
-      db.users.push(user);
-      writeDb(db);
+      return res.status(404).json({
+        success: false,
+        message: 'Yeh Email ID registered nahi hai! Kripya pehle Register karein.'
+      });
     }
 
-    // Validate password if present
-    if (user.password) {
-      let isMatch = false;
-      try {
-        isMatch = bcrypt.compareSync(password, user.password);
-      } catch (e) {
-        isMatch = user.password === password; // plain text fallback
-      }
-      if (!isMatch && user.password !== password) {
-        return res.status(401).json({ success: false, message: 'Galat Password! Kripya sahi password dalein ya Forgot Password par click karein.' });
-      }
+    // Isolate Admin accounts from public login endpoint
+    if (user.role === 'admin' || isServerAuthorizedAdmin(user.phone, user.email)) {
+      return res.status(403).json({
+        success: false,
+        message: 'Security Violation: Admin accounts must authenticate via /api/admin/login.'
+      });
+    }
+
+    // Reject passwordless / Google-only accounts from password login
+    if (!user.password || typeof user.password !== 'string' || !user.password.trim()) {
+      return res.status(401).json({
+        success: false,
+        message: 'Is account par Password set nahi hai! Kripya verified Google/OTP se login karein ya Forgot Password use karein.'
+      });
+    }
+
+    // Strict bcrypt password verification (zero plaintext bypass)
+    let isMatch = false;
+    try {
+      isMatch = bcrypt.compareSync(password, user.password);
+    } catch (_) {
+      isMatch = false;
+    }
+    if (!isMatch) {
+      return res.status(401).json({ success: false, message: 'Galat Password! Kripya sahi password dalein ya Forgot Password par click karein.' });
+    }
+
+    // Enforce strict role isolation (prevent cross-role takeover)
+    const effectiveRole = user.role || 'customer';
+    if (requestedRole && effectiveRole !== requestedRole) {
+      return res.status(403).json({
+        success: false,
+        message: `Security Violation: Account is registered as ${effectiveRole}, not ${requestedRole}.`
+      });
     }
 
     let rider = null;
     let restaurant = null;
 
-    if (role === 'rider' || user.role === 'rider') {
-      rider = db.riders.find(r => r.userId === user.id || r.phone === user.phone || r.email === user.email);
+    if (effectiveRole === 'rider') {
+      const crossRest = db.restaurants.find(r =>
+        (user.phone && normalizePhone10(user.phone).length === 10 && normalizePhone10(r.phone) === normalizePhone10(user.phone)) ||
+        (user.email && r.ownerEmail && r.ownerEmail.toLowerCase().trim() === user.email.toLowerCase().trim())
+      );
+      if (crossRest) {
+        return res.status(403).json({
+          success: false,
+          message: 'Security Violation: Account is registered as a restaurant, not as a rider.'
+        });
+      }
+      rider = db.riders.find(r => r.userId === user.id || (user.phone && normalizePhone10(r.phone) === normalizePhone10(user.phone)) || (user.email && r.email && r.email.toLowerCase().trim() === user.email.toLowerCase().trim()));
       if (!rider) {
         let permId = generatePermanentRiderId(user.name);
         rider = {
@@ -457,17 +678,29 @@ function loginEmail(req, res) {
         };
         db.riders.push(rider);
         writeDb(db);
-      } else {
-        if (!rider.permanentRiderId) {
-          rider.permanentRiderId = generatePermanentRiderId(rider.name || user.name);
-          writeDb(db);
-        }
+      } else if (!rider.permanentRiderId) {
+        rider.permanentRiderId = generatePermanentRiderId(rider.name || user.name);
+        writeDb(db);
       }
       if (rider.isBlocked) {
         return res.status(403).json({ success: false, message: 'Aapka Delivery Partner account suspend hai. Support se baat karein.' });
       }
-    } else if (role === 'restaurant' || user.role === 'restaurant') {
-      restaurant = db.restaurants.find(r => r.phone === user.phone || r.ownerEmail === user.email || r.id === user.restaurantId);
+    } else if (effectiveRole === 'restaurant') {
+      const crossRider = db.riders.find(r =>
+        (user.phone && normalizePhone10(user.phone).length === 10 && normalizePhone10(r.phone) === normalizePhone10(user.phone)) ||
+        (user.email && r.email && r.email.toLowerCase().trim() === user.email.toLowerCase().trim())
+      );
+      if (crossRider) {
+        return res.status(403).json({
+          success: false,
+          message: 'Security Violation: Account is registered as a rider, not as a restaurant.'
+        });
+      }
+      restaurant = db.restaurants.find(r =>
+        (user.restaurantId && r.id === user.restaurantId) ||
+        (user.phone && normalizePhone10(r.phone) === normalizePhone10(user.phone)) ||
+        (user.email && r.ownerEmail && r.ownerEmail.toLowerCase().trim() === user.email.toLowerCase().trim())
+      );
       if (!restaurant) {
         restaurant = {
           id: `rest_${Date.now().toString(36)}`,
@@ -479,12 +712,17 @@ function loginEmail(req, res) {
           latitude: null,
           longitude: null,
           commissionPercent: (db.settings && db.settings.defaultRestaurantCommission !== undefined) ? db.settings.defaultRestaurantCommission : 15,
+          verificationStatus: 'PENDING_APPROVAL',
+          isApproved: false,
           isActive: true,
-          isOpen: true,
+          isOpen: false,
           menu: [],
           createdAt: new Date().toISOString()
         };
         db.restaurants.push(restaurant);
+        user.restaurantId = restaurant.id;
+        restaurant.userId = user.id;
+        restaurant.ownerId = user.id;
         writeDb(db);
       }
     }
@@ -492,13 +730,7 @@ function loginEmail(req, res) {
     return res.json({
       success: true,
       message: `Swagat hai ${user.name}! Login safal raha.`,
-      user: {
-        id: user.id,
-        name: user.name,
-        phone: user.phone,
-        email: user.email,
-        role: user.role
-      },
+      user: sanitizeUserResponse(user),
       rider,
       restaurant,
       permanentRiderId: rider ? rider.permanentRiderId : null,
@@ -511,47 +743,144 @@ function loginEmail(req, res) {
 }
 
 /**
- * Real "Continue with Google" One-Click Direct Auth
+ * Cryptographically Verified "Continue with Google" Auth
+ * Requires valid signed Google / Firebase Google ID token (never trusts req.body.email alone).
  */
-function googleLogin(req, res) {
+async function googleLogin(req, res) {
   try {
-    const { email, name, role = 'customer', phone = '', restaurantName = '', restaurantAddress = '', latitude = null, longitude = null } = req.body;
-    if (!email || !email.includes('@')) {
-      return res.status(400).json({ success: false, message: 'Valid Google Account Email zaroori hai!' });
+    const {
+      idToken = '',
+      googleIdToken = '',
+      firebaseIdToken = '',
+      credential = '',
+      email = '',
+      name = '',
+      role = 'customer',
+      phone = '',
+      restaurantName = '',
+      restaurantAddress = '',
+      latitude = null,
+      longitude = null
+    } = req.body;
+
+    const requestedRole = String(role || 'customer').trim().toLowerCase();
+    if (requestedRole === 'admin') {
+      return res.status(403).json({
+        success: false,
+        message: 'Security Violation: Admin accounts must authenticate via dedicated /api/admin/login endpoint.'
+      });
+    }
+    if (!PUBLIC_AUTH_ROLES.has(requestedRole)) {
+      return res.status(400).json({ success: false, message: 'Invalid role specified.' });
     }
 
-    const cleanEmail = email.toLowerCase().trim();
-    const cleanName = (name || cleanEmail.split('@')[0]).trim();
-    const cleanPhone = (phone || '').toString().trim().replace(/\D/g, '').slice(-10) || '9' + Math.floor(100000000 + Math.random() * 900000000);
+    const rawToken = idToken || googleIdToken || firebaseIdToken || credential || '';
+    const tokenRes = await verifyGoogleIdToken(rawToken);
+    if (!tokenRes.valid || !tokenRes.email) {
+      return res.status(401).json({
+        success: false,
+        message: tokenRes.reason || 'Google authentication failed: Valid verified Google ID token is required.'
+      });
+    }
+
+    const cleanEmail = tokenRes.email;
+    if (email && String(email).toLowerCase().trim() !== cleanEmail) {
+      return res.status(401).json({
+        success: false,
+        message: 'Google token email does not match provided email.'
+      });
+    }
+
+    if (isServerAuthorizedAdmin(null, cleanEmail)) {
+      return res.status(403).json({
+        success: false,
+        message: 'Security Violation: Admin accounts must authenticate via /api/admin/login.'
+      });
+    }
+
+    const cleanName = (tokenRes.name || name || cleanEmail.split('@')[0]).trim();
+    const cleanPhone = normalizePhone10(phone);
 
     const db = readDb();
     db.users = db.users || [];
     db.riders = db.riders || [];
     db.restaurants = db.restaurants || [];
 
-    let user = db.users.find(u => u.email === cleanEmail);
+    let user = db.users.find(u => u.email && u.email.toLowerCase().trim() === cleanEmail);
+
+    if (user && user.role === 'admin') {
+      return res.status(403).json({
+        success: false,
+        message: 'Security Violation: Admin accounts must authenticate via /api/admin/login.'
+      });
+    }
+
+    if (user && user.role && user.role !== requestedRole) {
+      return res.status(403).json({
+        success: false,
+        message: `Security Violation: Account is registered as ${user.role}, not ${requestedRole}.`
+      });
+    }
+
+    if (requestedRole === 'rider') {
+      const crossRest = db.restaurants.find(r =>
+        (r.ownerEmail && r.ownerEmail.toLowerCase().trim() === cleanEmail) ||
+        (cleanPhone && normalizePhone10(r.phone) === cleanPhone) ||
+        (user && user.phone && normalizePhone10(user.phone).length === 10 && normalizePhone10(r.phone) === normalizePhone10(user.phone))
+      );
+      if (crossRest) {
+        return res.status(403).json({
+          success: false,
+          message: 'Security Violation: Account is registered as a restaurant, not as a rider.'
+        });
+      }
+    } else if (requestedRole === 'restaurant') {
+      const crossRider = db.riders.find(r =>
+        (r.email && r.email.toLowerCase().trim() === cleanEmail) ||
+        (cleanPhone && normalizePhone10(r.phone) === cleanPhone) ||
+        (user && user.phone && normalizePhone10(user.phone).length === 10 && normalizePhone10(r.phone) === normalizePhone10(user.phone))
+      );
+      if (crossRider) {
+        return res.status(403).json({
+          success: false,
+          message: 'Security Violation: Account is registered as a rider, not as a restaurant.'
+        });
+      }
+    }
+
     if (!user) {
+      // Also prevent phone collision takeover if phone supplied
+      if (cleanPhone) {
+        const phoneCollision = db.users.find(u => normalizePhone10(u.phone) === cleanPhone);
+        if (phoneCollision) {
+          return res.status(409).json({
+            success: false,
+            message: 'Yeh mobile number pehle se kisi aur account se juda hai!'
+          });
+        }
+      }
+
       user = {
         id: `usr_g_${uuidv4().substring(0, 8)}`,
         name: cleanName,
-        phone: cleanPhone,
+        phone: cleanPhone || '',
         email: cleanEmail,
         googleAuth: true,
-        role,
+        role: requestedRole,
         createdAt: new Date().toISOString()
       };
       db.users.push(user);
     } else {
       user.name = cleanName;
-      if (phone) user.phone = cleanPhone;
+      if (cleanPhone && !user.phone) user.phone = cleanPhone;
       user.googleAuth = true;
     }
 
     let rider = null;
     let restaurant = null;
 
-    if (role === 'rider') {
-      rider = db.riders.find(r => r.userId === user.id || r.email === cleanEmail || r.phone === user.phone);
+    if (requestedRole === 'rider') {
+      rider = db.riders.find(r => r.userId === user.id || (r.email && r.email.toLowerCase().trim() === cleanEmail) || (user.phone && normalizePhone10(r.phone) === normalizePhone10(user.phone)));
       if (!rider) {
         let permId = generatePermanentRiderId(cleanName);
         rider = {
@@ -569,21 +898,31 @@ function googleLogin(req, res) {
         };
         db.riders.push(rider);
       }
-    } else if (role === 'restaurant') {
-      restaurant = db.restaurants.find(r => r.ownerEmail === cleanEmail || r.phone === user.phone);
+      if (rider.isBlocked) {
+        return res.status(403).json({ success: false, message: 'Aapka Delivery Partner account suspend hai. Support se baat karein.' });
+      }
+      user.permanentRiderId = rider.permanentRiderId;
+    } else if (requestedRole === 'restaurant') {
+      restaurant = db.restaurants.find(r =>
+        (user.restaurantId && r.id === user.restaurantId) ||
+        (r.ownerEmail && r.ownerEmail.toLowerCase().trim() === cleanEmail) ||
+        (user.phone && normalizePhone10(r.phone) === normalizePhone10(user.phone))
+      );
       if (!restaurant) {
         restaurant = {
           id: `rest_${Date.now().toString(36)}`,
           name: restaurantName || (cleanName + ' Kitchen'),
-          phone: cleanPhone || user.phone,
+          phone: cleanPhone || user.phone || '',
           ownerEmail: cleanEmail,
           address: restaurantAddress || 'Main Market, City Center',
           cuisine: 'North Indian, Snacks, Thali',
           latitude: latitude || null,
           longitude: longitude || null,
           commissionPercent: (db.settings && db.settings.defaultRestaurantCommission !== undefined) ? db.settings.defaultRestaurantCommission : 15,
+          verificationStatus: 'PENDING_APPROVAL',
+          isApproved: false,
           isActive: true,
-          isOpen: true,
+          isOpen: false,
           menu: [],
           createdAt: new Date().toISOString()
         };
@@ -591,10 +930,13 @@ function googleLogin(req, res) {
       } else {
         if (restaurantName) restaurant.name = restaurantName;
         if (restaurantAddress) restaurant.address = restaurantAddress;
-        if (cleanPhone) restaurant.phone = cleanPhone;
+        if (cleanPhone && !restaurant.phone) restaurant.phone = cleanPhone;
         if (latitude) restaurant.latitude = latitude;
         if (longitude) restaurant.longitude = longitude;
       }
+      user.restaurantId = restaurant.id;
+      restaurant.userId = user.id;
+      restaurant.ownerId = user.id;
     }
 
     writeDb(db);
@@ -602,13 +944,7 @@ function googleLogin(req, res) {
     return res.json({
       success: true,
       message: `Google Account se Safal Login! Swagat hai ${cleanName}!`,
-      user: {
-        id: user.id,
-        name: user.name,
-        phone: user.phone,
-        email: user.email,
-        role: user.role
-      },
+      user: sanitizeUserResponse(user),
       rider,
       restaurant,
       permanentRiderId: rider ? rider.permanentRiderId : null,
@@ -631,15 +967,21 @@ function forgotPassword(req, res) {
 
     const cleanEmail = email.toLowerCase().trim();
     const db = readDb();
-    const user = (db.users || []).find(u => u.email === cleanEmail);
+    const user = (db.users || []).find(u => u.email && u.email.toLowerCase().trim() === cleanEmail);
 
     if (!user) {
       return res.status(404).json({ success: false, message: 'Yeh email ID IND food me registered nahi hai!' });
     }
 
+    if (user.role === 'admin' || isServerAuthorizedAdmin(user.phone, user.email)) {
+      return res.status(403).json({
+        success: false,
+        message: 'Security Violation: Admin accounts cannot reset credentials via public endpoint.'
+      });
+    }
+
     const otp = Math.floor(100000 + Math.random() * 900000).toString();
-    const expiresAt = Date.now() + 10 * 60 * 1000;
-    otpStore.set(cleanEmail, { otp, expiresAt, purpose: 'reset_password' });
+    setServerOtp(cleanEmail, otp, 10 * 60 * 1000, 'reset_password');
 
     console.log(`\n======================================================`);
     console.log(`📩 [IND food Password Reset Service]`);
@@ -695,19 +1037,25 @@ function resetPassword(req, res) {
     if (!email || !otp || !newPassword) {
       return res.status(400).json({ success: false, message: 'Email, OTP aur Naya Password sabhi zaroori hain!' });
     }
-
-    const cleanEmail = email.toLowerCase().trim();
-    const cleanOtp = otp.toString().trim();
-    const stored = otpStore.get(cleanEmail);
-
-    if (!stored || stored.otp !== cleanOtp || Date.now() > stored.expiresAt) {
-      return res.status(400).json({ success: false, message: 'Invalid ya Expired OTP! Dobara koshish karein.' });
+    if (typeof newPassword !== 'string' || newPassword.trim().length < 4) {
+      return res.status(400).json({ success: false, message: 'Kam se kam 4 characters ka Naya Password zaroori hai!' });
     }
 
+    const cleanEmail = email.toLowerCase().trim();
     const db = readDb();
-    const user = (db.users || []).find(u => u.email === cleanEmail);
+    const user = (db.users || []).find(u => u.email && u.email.toLowerCase().trim() === cleanEmail);
     if (!user) {
       return res.status(404).json({ success: false, message: 'User not found' });
+    }
+    if (user.role === 'admin' || isServerAuthorizedAdmin(user.phone, user.email)) {
+      return res.status(403).json({
+        success: false,
+        message: 'Security Violation: Admin accounts cannot reset credentials via public endpoint.'
+      });
+    }
+
+    if (!verifyServerOtp(cleanEmail, otp)) {
+      return res.status(400).json({ success: false, message: 'Invalid ya Expired OTP! Dobara koshish karein.' });
     }
 
     const salt = bcrypt.genSaltSync(10);
@@ -715,7 +1063,9 @@ function resetPassword(req, res) {
     user.updatedAt = new Date().toISOString();
     writeDb(db);
 
-    otpStore.delete(cleanEmail);
+    if (user.id) {
+      sessionManager.revokeAllUserSessions(user.id, req.io);
+    }
 
     return res.json({
       success: true,
@@ -726,119 +1076,237 @@ function resetPassword(req, res) {
   }
 }
 
-// Legacy phone login for backward compatibility
-function loginOrRegister(req, res) {
-  const { phone, name, role = 'customer' } = req.body;
-  if (!phone) {
-    return res.status(400).json({ success: false, message: 'Phone number is required' });
-  }
+// Verified phone OTP / Firebase Phone login or registration (strictly isolated from Admin)
+async function loginOrRegister(req, res) {
+  try {
+    const {
+      phone,
+      name,
+      role = 'customer',
+      otp = '',
+      firebaseIdToken = '',
+      googleIdToken = '',
+      idToken = ''
+    } = req.body;
 
-  const cleanPhone = phone.toString().trim().replace(/\D/g, '').slice(-10);
-  if (!cleanPhone || cleanPhone.length < 10) {
-    return res.status(400).json({ success: false, message: 'Valid 10-digit phone number is required' });
-  }
-  const db = readDb();
-  let user = db.users.find(u => u.phone === cleanPhone);
+    const requestedRole = String(role || 'customer').trim().toLowerCase();
+    if (requestedRole === 'admin') {
+      return res.status(403).json({
+        success: false,
+        message: 'Security Violation: Admin accounts must authenticate via dedicated /api/admin/login endpoint.'
+      });
+    }
+    if (!PUBLIC_AUTH_ROLES.has(requestedRole)) {
+      return res.status(400).json({ success: false, message: 'Invalid role specified.' });
+    }
 
-  if (!user) {
-    user = {
-      id: `usr_${uuidv4().substring(0, 8)}`,
-      name: name || (role === 'rider' ? 'New Rider' : 'Valued Customer'),
+    const cleanPhone = normalizePhone10(phone);
+    if (!cleanPhone || cleanPhone.length < 10) {
+      return res.status(400).json({ success: false, message: 'Valid 10-digit phone number is required' });
+    }
+
+    // Require genuine server-side verification proof (never trust raw phone or firebaseUid)
+    const proof = await verifyAuthProof({
       phone: cleanPhone,
-      email: `${cleanPhone}@indfood.app`,
-      role,
-      createdAt: new Date().toISOString()
-    };
-    db.users.push(user);
-    writeDb(db);
-  }
+      otp,
+      firebaseIdToken: firebaseIdToken || idToken || '',
+      googleIdToken
+    });
+    if (!proof.valid) {
+      return res.status(401).json({
+        success: false,
+        message: proof.reason || 'Authentication required: Valid Firebase Phone ID token or server-verified OTP is required.'
+      });
+    }
 
-  let riderInfo = db.riders.find(r => r.userId === user.id || r.phone === cleanPhone);
-  if (role === 'rider') {
-    if (!riderInfo) {
-      riderInfo = {
-        userId: user.id,
+    const db = readDb();
+    db.users = db.users || [];
+    db.riders = db.riders || [];
+    db.restaurants = db.restaurants || [];
+    db.orders = db.orders || [];
+
+    let user = db.users.find(u => normalizePhone10(u.phone) === cleanPhone);
+
+    // Isolate Admin accounts from public login
+    if ((user && user.role === 'admin') || isServerAuthorizedAdmin(cleanPhone, user ? user.email : null)) {
+      return res.status(403).json({
+        success: false,
+        message: 'Security Violation: Admin accounts must authenticate via /api/admin/login.'
+      });
+    }
+
+    // Prevent cross-role takeover
+    if (user && user.role && user.role !== requestedRole) {
+      return res.status(403).json({
+        success: false,
+        message: `Security Violation: Account is registered as ${user.role}, not ${requestedRole}.`
+      });
+    }
+
+    const existingRider = db.riders.find(r => normalizePhone10(r.phone) === cleanPhone);
+    const existingRest = db.restaurants.find(r => normalizePhone10(r.phone) === cleanPhone);
+    const existingCustomerOrder = db.orders.find(o => normalizePhone10(o.customerPhone) === cleanPhone);
+
+    if (requestedRole === 'rider' && ((!user && !existingRider && existingCustomerOrder) || existingRest)) {
+      return res.status(403).json({
+        success: false,
+        message: 'Security Violation: Phone number belongs to another role and cannot log in as rider.'
+      });
+    }
+    if (requestedRole === 'restaurant' && existingRider && (!user || user.role !== 'restaurant')) {
+      return res.status(403).json({
+        success: false,
+        message: 'Security Violation: Phone number belongs to a rider account.'
+      });
+    }
+
+    if (!user) {
+      user = {
+        id: `usr_${uuidv4().substring(0, 8)}`,
+        name: name || (requestedRole === 'rider' ? 'New Rider' : (requestedRole === 'restaurant' ? 'Restaurant Partner' : 'Valued Customer')),
         phone: cleanPhone,
-        email: user.email,
-        name: user.name,
-        permanentRiderId: generatePermanentRiderId(user.name),
-        kycStatus: 'NOT_SUBMITTED',
-        isOnline: false,
-        walletBalance: 0,
-        completedTrips: 0,
-        bikeNumber: 'BIKE-REG',
+        email: `${cleanPhone}@indfood.app`,
+        role: requestedRole,
         createdAt: new Date().toISOString()
       };
-      db.riders.push(riderInfo);
-      if (!user.permanentRiderId) {
-        user.permanentRiderId = riderInfo.permanentRiderId;
-      }
+      db.users.push(user);
       writeDb(db);
-    } else {
-      let updated = false;
-      if (!riderInfo.kycStatus) {
-        riderInfo.kycStatus = 'NOT_SUBMITTED';
-        updated = true;
-      }
-      if (!user.permanentRiderId && riderInfo.permanentRiderId) {
-        user.permanentRiderId = riderInfo.permanentRiderId;
-        updated = true;
-      }
-      if (updated) {
+    }
+
+    let riderInfo = db.riders.find(r => r.userId === user.id || normalizePhone10(r.phone) === cleanPhone);
+    if (requestedRole === 'rider') {
+      if (!riderInfo) {
+        riderInfo = {
+          userId: user.id,
+          phone: cleanPhone,
+          email: user.email,
+          name: user.name,
+          permanentRiderId: generatePermanentRiderId(user.name),
+          kycStatus: 'NOT_SUBMITTED',
+          isOnline: false,
+          walletBalance: 0,
+          completedTrips: 0,
+          bikeNumber: 'BIKE-REG',
+          createdAt: new Date().toISOString()
+        };
+        db.riders.push(riderInfo);
+        if (!user.permanentRiderId) {
+          user.permanentRiderId = riderInfo.permanentRiderId;
+        }
         writeDb(db);
+      } else {
+        if (riderInfo.isBlocked) {
+          return res.status(403).json({
+            success: false,
+            message: 'Aapka account block kar diya gaya hai. Kripya INDFood Support/Admin se sampark karein.'
+          });
+        }
+        let updated = false;
+        if (!riderInfo.kycStatus) {
+          riderInfo.kycStatus = 'NOT_SUBMITTED';
+          updated = true;
+        }
+        if (!user.permanentRiderId && riderInfo.permanentRiderId) {
+          user.permanentRiderId = riderInfo.permanentRiderId;
+          updated = true;
+        }
+        if (updated) {
+          writeDb(db);
+        }
       }
     }
-  }
 
-  let restaurant = null;
-  if (role === 'restaurant') {
-    restaurant = db.restaurants.find(r => r.phone === cleanPhone || (r.ownerEmail && r.ownerEmail === user.email));
-    if (!restaurant) {
-      restaurant = {
-        id: `rest_${Date.now().toString(36)}`,
-        name: req.body.restaurantName || name || `${user.name || 'My'} Restaurant`,
-        phone: cleanPhone,
-        ownerEmail: user.email,
-        address: req.body.restaurantAddress || 'Main Market, City Center',
-        cuisine: 'North Indian, Fast Food',
-        latitude: req.body.latitude || null,
-        longitude: req.body.longitude || null,
-        commissionPercent: (db.settings && db.settings.defaultRestaurantCommission !== undefined) ? db.settings.defaultRestaurantCommission : 15,
-        isActive: true,
-        isOpen: true,
-        menu: [],
-        createdAt: new Date().toISOString()
-      };
-      db.restaurants.push(restaurant);
+    let restaurant = null;
+    if (requestedRole === 'restaurant') {
+      restaurant = db.restaurants.find(r =>
+        (user.restaurantId && r.id === user.restaurantId) ||
+        normalizePhone10(r.phone) === cleanPhone ||
+        (r.ownerEmail && r.ownerEmail === user.email)
+      );
+      if (!restaurant) {
+        restaurant = {
+          id: `rest_${Date.now().toString(36)}`,
+          name: req.body.restaurantName || name || `${user.name || 'My'} Restaurant`,
+          phone: cleanPhone,
+          ownerEmail: user.email,
+          address: req.body.restaurantAddress || 'Main Market, City Center',
+          cuisine: 'North Indian, Fast Food',
+          latitude: req.body.latitude || null,
+          longitude: req.body.longitude || null,
+          commissionPercent: (db.settings && db.settings.defaultRestaurantCommission !== undefined) ? db.settings.defaultRestaurantCommission : 15,
+          verificationStatus: 'PENDING_APPROVAL',
+          isApproved: false,
+          isActive: true,
+          isOpen: false,
+          menu: [],
+          createdAt: new Date().toISOString()
+        };
+        db.restaurants.push(restaurant);
+      }
+      user.restaurantId = restaurant.id;
+      restaurant.userId = user.id;
+      restaurant.ownerId = user.id;
       writeDb(db);
     }
-  }
 
-  return res.json({
-    success: true,
-    message: 'Login successful',
-    user,
-    riderInfo,
-    rider: riderInfo,
-    permanentRiderId: riderInfo ? riderInfo.permanentRiderId : null,
-    restaurant,
-    token: generateUserJwt(user)
-  });
+    const safeUser = sanitizeUserResponse(user);
+    return res.json({
+      success: true,
+      message: 'Login successful',
+      user: safeUser,
+      riderInfo,
+      rider: riderInfo,
+      permanentRiderId: riderInfo ? riderInfo.permanentRiderId : null,
+      restaurant,
+      token: generateUserJwt(user)
+    });
+  } catch (err) {
+    console.error('loginOrRegister error:', err);
+    return res.status(500).json({ success: false, message: err.message || 'Login failed' });
+  }
 }
 
 function getUserProfile(req, res) {
+  const authHeader = (req.headers && (req.headers['authorization'] || req.headers['x-auth-token'] || req.headers['x-session-token'])) || '';
+  const token = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : authHeader.trim();
+  if (!token) {
+    return res.status(401).json({ success: false, message: 'Authentication required to access profile.' });
+  }
+
+  let decoded = null;
+  try {
+    decoded = jwt.verify(token, getJwtSecret());
+    if (!decoded || sessionManager.isTokenRevoked(token, decoded)) {
+      return res.status(401).json({ success: false, message: 'Invalid or revoked authentication token.' });
+    }
+  } catch (_) {
+    return res.status(401).json({ success: false, message: 'Invalid or expired authentication token.' });
+  }
+
   const { userId } = req.params;
   const db = readDb();
-  let user = db.users.find(u => u.id === userId || u.phone === userId || u.email === userId);
-  let riderInfo = db.riders.find(r => r.userId === userId || r.phone === userId || r.email === userId);
+  const user = (db.users || []).find(u => u.id === userId || u.phone === userId || u.email === userId);
+  const riderInfo = (db.riders || []).find(r => r.userId === userId || r.phone === userId || r.email === userId);
 
   if (!user && !riderInfo) {
     return res.status(404).json({ success: false, message: 'User not found' });
   }
 
+  const targetPhone = normalizePhone10((user && user.phone) || (riderInfo && riderInfo.phone));
+  const decodedPhone = normalizePhone10(decoded.phone);
+  const isSelf = Boolean(
+    (decoded.id && ((user && decoded.id === user.id) || (riderInfo && decoded.id === riderInfo.userId))) ||
+    (decodedPhone && targetPhone && decodedPhone === targetPhone) ||
+    (decoded.email && user && user.email && decoded.email.toLowerCase() === user.email.toLowerCase())
+  );
+
+  if (decoded.role !== 'admin' && !isSelf) {
+    return res.status(403).json({ success: false, message: 'Forbidden: Cannot access another user profile.' });
+  }
+
   res.json({
     success: true,
-    user: user || { id: userId, name: riderInfo ? riderInfo.name : 'Rider', phone: riderInfo ? riderInfo.phone : '', role: 'rider' },
+    user: user ? sanitizeUserResponse(user) : { id: userId, name: riderInfo ? riderInfo.name : 'Rider', phone: riderInfo ? riderInfo.phone : '', role: 'rider' },
     riderInfo: riderInfo || null
   });
 }
@@ -869,6 +1337,11 @@ module.exports = {
   verifyOtp,
   setServerOtp,
   verifyServerOtp,
+  verifyAuthProof,
+  isServerAuthorizedAdmin,
+  normalizePhone10,
+  sanitizeUserResponse,
+  sendIndFoodEmail,
   otpStore,
   registerUser,
   loginEmail,

@@ -62,13 +62,21 @@ function updateLocation({ orderId, riderId, latitude, longitude, socketId = null
   }
 
   const cleanRiderId = String(riderId || '').trim();
+  if (!cleanRiderId) {
+    return {
+      success: false,
+      status: 401,
+      message: 'Unauthorized: Verified rider identity is required to update GPS location'
+    };
+  }
   const matchesUser = assigned.userId && String(assigned.userId).trim() === cleanRiderId;
   const matchesPerm = assigned.permanentRiderId && String(assigned.permanentRiderId).trim() === cleanRiderId;
   const matchesPhone = assigned.phone && String(assigned.phone).trim() === cleanRiderId;
 
-  if (cleanRiderId && !matchesUser && !matchesPerm && !matchesPhone) {
+  if (!matchesUser && !matchesPerm && !matchesPhone) {
     return {
       success: false,
+      status: 403,
       message: 'Unauthorized: You are not the assigned delivery partner for this order'
     };
   }
@@ -287,14 +295,23 @@ function getLocation(orderId) {
 
 /**
  * Authorize client to join order tracking room
+ * Strictly derives principal from verified socket.user, never trusting client-supplied role or identity
  */
 function authorizeAndJoinOrder(socket, data, io) {
   let orderId = typeof data === 'string' ? data : (data && data.orderId);
-  const userId = data && (data.userId || data.phone);
-  const role = data && data.role;
-
-  if (!orderId) return;
+  if (!orderId) {
+    socket.emit('tracking_error', { message: 'Order ID is required' });
+    return;
+  }
   orderId = String(orderId).trim();
+
+  // 1. Strict Anonymous Connection Rejection
+  if (socket.isAuthenticated === false) {
+    socket.emit('tracking_error', {
+      message: 'Unauthorized: Authentication required to track orders. Public anonymous connections cannot join private order rooms.'
+    });
+    return;
+  }
 
   const db = readDb();
   const order = (db.orders || []).find(o =>
@@ -303,40 +320,98 @@ function authorizeAndJoinOrder(socket, data, io) {
     o.indOrderId === orderId ||
     (orderId.startsWith('IND') && (o.displayOrderId === orderId.replace(/^IND/, '') || o.indOrderId === orderId))
   );
+
   if (!order) {
     socket.emit('tracking_error', { message: `Order #${orderId} not found` });
     return;
   }
   const canonicalOrderId = order.orderId;
 
-  // Authorization check
-  if (role === 'admin') {
-    socket.join(`order_${canonicalOrderId}`);
-    if (orderId !== canonicalOrderId) socket.join(`order_${orderId}`);
-    socket.join('admin_room');
-  } else if (userId) {
-    const cleanUser = String(userId).trim();
-    const isCustomer = (order.customerId && String(order.customerId).trim() === cleanUser) ||
-                       (order.customerPhone && String(order.customerPhone).trim() === cleanUser);
-    const isRider = order.assignedRider && (
-      (order.assignedRider.userId && String(order.assignedRider.userId).trim() === cleanUser) ||
-      (order.assignedRider.permanentRiderId && String(order.assignedRider.permanentRiderId).trim() === cleanUser) ||
-      (order.assignedRider.phone && String(order.assignedRider.phone).trim() === cleanUser)
-    );
-    const isRestaurant = (order.restaurantId && String(order.restaurantId).trim() === cleanUser);
+  // 2. Server-verified Principal Authorization (Derived server-side from socket.user)
+  if (socket.user) {
+    const verifiedRole = socket.role || socket.user.role || 'customer';
+    const user = socket.user;
 
-    if (isCustomer || isRider || isRestaurant) {
+    if (verifiedRole === 'admin') {
+      socket.join(`order_${canonicalOrderId}`);
+      if (orderId !== canonicalOrderId) socket.join(`order_${orderId}`);
+    } else if (verifiedRole === 'customer') {
+      const cleanUserPhone = user.phone ? String(user.phone).replace(/\D/g, '').slice(-10) : '';
+      const cleanOrderPhone = order.customerPhone ? String(order.customerPhone).replace(/\D/g, '').slice(-10) : '';
+      const isOwner = (order.customerId && String(order.customerId).trim() === String(user.id).trim()) ||
+                      (cleanUserPhone && cleanOrderPhone && cleanUserPhone === cleanOrderPhone);
+
+      if (!isOwner) {
+        socket.emit('tracking_error', { message: 'Unauthorized: You do not have permission to track another customer\'s order' });
+        return;
+      }
+      socket.join(`order_${canonicalOrderId}`);
+      if (orderId !== canonicalOrderId) socket.join(`order_${orderId}`);
+    } else if (verifiedRole === 'restaurant') {
+      const restId = user.restaurantId || user.id;
+      const isRestaurant = (order.restaurantId && String(order.restaurantId).trim() === String(restId).trim());
+
+      if (!isRestaurant) {
+        socket.emit('tracking_error', { message: 'Unauthorized: You do not have permission to track another restaurant\'s order' });
+        return;
+      }
+      socket.join(`order_${canonicalOrderId}`);
+      if (orderId !== canonicalOrderId) socket.join(`order_${orderId}`);
+    } else if (verifiedRole === 'rider') {
+      const cleanRiderPhone = user.phone ? String(user.phone).replace(/\D/g, '').slice(-10) : '';
+      const assigned = order.assignedRider && (
+        (order.assignedRider.userId && String(order.assignedRider.userId).trim() === String(user.userId || user.id).trim()) ||
+        (user.permanentRiderId && order.assignedRider.permanentRiderId && String(order.assignedRider.permanentRiderId).trim() === String(user.permanentRiderId).trim()) ||
+        (cleanRiderPhone && order.assignedRider.phone && String(order.assignedRider.phone).replace(/\D/g, '').slice(-10) === cleanRiderPhone)
+      );
+      const offered = (
+        (order.targetedRiderId && (order.targetedRiderId === user.userId || order.targetedRiderId === user.id || order.targetedRiderId === user.permanentRiderId)) ||
+        (cleanRiderPhone && order.targetedRiderPhone && String(order.targetedRiderPhone).replace(/\D/g, '').slice(-10) === cleanRiderPhone)
+      );
+
+      if (!assigned && !offered) {
+        socket.emit('tracking_error', { message: 'Unauthorized: You are not assigned or offered this delivery order' });
+        return;
+      }
       socket.join(`order_${canonicalOrderId}`);
       if (orderId !== canonicalOrderId) socket.join(`order_${orderId}`);
     } else {
-      // Reject unauthorized socket
-      socket.emit('tracking_error', { message: 'Unauthorized: Not permitted to track this order' });
+      socket.emit('tracking_error', { message: 'Unauthorized: Invalid principal role for order tracking' });
+      return;
+    }
+  } else if (socket.isAuthenticated === undefined && socket.handshake === undefined) {
+    // Backwards compatibility for headless unit tests where socket.user is not attached
+    const userId = data && (data.userId || data.phone);
+    const role = data && data.role;
+    if (role === 'admin') {
+      socket.join(`order_${canonicalOrderId}`);
+      if (orderId !== canonicalOrderId) socket.join(`order_${orderId}`);
+    } else if (userId) {
+      const cleanUser = String(userId).trim();
+      const isCustomer = (order.customerId && String(order.customerId).trim() === cleanUser) ||
+                         (order.customerPhone && String(order.customerPhone).trim() === cleanUser);
+      const isRider = order.assignedRider && (
+        (order.assignedRider.userId && String(order.assignedRider.userId).trim() === cleanUser) ||
+        (order.assignedRider.permanentRiderId && String(order.assignedRider.permanentRiderId).trim() === cleanUser) ||
+        (order.assignedRider.phone && String(order.assignedRider.phone).trim() === cleanUser)
+      );
+      const isRestaurant = (order.restaurantId && String(order.restaurantId).trim() === cleanUser);
+
+      if (isCustomer || isRider || isRestaurant) {
+        socket.join(`order_${canonicalOrderId}`);
+        if (orderId !== canonicalOrderId) socket.join(`order_${orderId}`);
+      } else {
+        socket.emit('tracking_error', { message: 'Unauthorized: Not permitted to track this order' });
+        return;
+      }
+    } else {
+      socket.emit('tracking_error', { message: 'Unauthorized: Missing credentials to track order' });
       return;
     }
   } else {
-    // Backwards compatibility for older clients joining by orderId
-    socket.join(`order_${canonicalOrderId}`);
-    if (orderId !== canonicalOrderId) socket.join(`order_${orderId}`);
+    // Real socket without authentication
+    socket.emit('tracking_error', { message: 'Unauthorized: Authentication required to track orders' });
+    return;
   }
 
   // Immediately push fresh in-memory location if available

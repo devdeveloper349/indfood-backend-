@@ -261,17 +261,17 @@ function verifyAuthToken(rawToken) {
     return { isValid: false, reason: 'Empty token string' };
   }
 
-  const ADMIN_SECRET = process.env.ADMIN_SECRET_KEY || 'indfood_admin_secret_2026';
+  const ADMIN_SECRET = process.env.ADMIN_SECRET_KEY;
 
   // 1. Direct Master Admin Secret Key match (Server-to-server)
-  if (token === ADMIN_SECRET) {
+  if (ADMIN_SECRET && token === ADMIN_SECRET) {
     return {
       isValid: true,
       role: 'admin',
       user: {
         id: 'usr_admin_1',
         name: 'INDFood Master Admin',
-        phone: '9999999999',
+        phone: process.env.ADMIN_PHONE || '',
         role: 'admin'
       }
     };

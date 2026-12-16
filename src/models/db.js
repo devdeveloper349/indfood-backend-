@@ -1,9 +1,30 @@
 const fs = require('fs');
 const path = require('path');
+const { PostgresAdapter } = require('./pgAdapter');
 
-const DB_FILE = path.join(__dirname, '../../data/database.json');
-const TMP_FILE = path.join(__dirname, '../../data/database.json.tmp');
-const BAK_FILE = path.join(__dirname, '../../data/database.json.bak');
+const DB_FILE = process.env.INDFOOD_DB_FILE
+  ? path.resolve(process.env.INDFOOD_DB_FILE)
+  : path.join(__dirname, '../../data/database.json');
+const TMP_FILE = `${DB_FILE}.tmp`;
+const BAK_FILE = `${DB_FILE}.bak`;
+
+let pgAdapter = null;
+let pgWriteQueue = Promise.resolve();
+let pgActive = false;
+let lastCommittedSnapshot = null;
+const pendingWrites = new Set();
+
+function isIsolatedTestMode() {
+  return Boolean(process.env.INDFOOD_DB_FILE);
+}
+
+function isProductionEnv() {
+  return process.env.NODE_ENV === 'production' || Boolean(process.env.RENDER || process.env.RENDER_EXTERNAL_URL);
+}
+
+function isPostgresMode() {
+  return !isIsolatedTestMode() && Boolean(process.env.DATABASE_URL && process.env.DATABASE_URL.trim());
+}
 
 // Initial clean schema defaults - ZERO fake data
 const defaultData = {
@@ -27,6 +48,18 @@ const defaultData = {
   ],
   orders: [],
   promocodes: [],
+  revokedTokens: [],
+  otaUpdates: [],
+  adminAuditLogs: [],
+  adminAuthSecurity: {
+    account: {
+      failedAttempts: 0,
+      lockUntil: 0,
+      lastFailedAt: 0,
+      lastSuccessAt: 0
+    },
+    sources: {}
+  },
   settings: {
     businessName: 'INDFood',
     businessUpiId: process.env.BUSINESS_UPI_ID || '9174782706@ybl',
@@ -70,6 +103,23 @@ function normalizeDb(parsed) {
     parsed = JSON.parse(JSON.stringify(defaultData));
   }
   parsed.promocodes = parsed.promocodes || [];
+  parsed.revokedTokens = parsed.revokedTokens || [];
+  parsed.otaUpdates = parsed.otaUpdates || [];
+  parsed.adminAuditLogs = Array.isArray(parsed.adminAuditLogs) ? parsed.adminAuditLogs : [];
+  if (!parsed.adminAuthSecurity || typeof parsed.adminAuthSecurity !== 'object') {
+    parsed.adminAuthSecurity = {};
+  }
+  if (!parsed.adminAuthSecurity.account || typeof parsed.adminAuthSecurity.account !== 'object') {
+    parsed.adminAuthSecurity.account = { failedAttempts: 0, lockUntil: 0, lastFailedAt: 0, lastSuccessAt: 0 };
+  } else {
+    parsed.adminAuthSecurity.account.failedAttempts = Number(parsed.adminAuthSecurity.account.failedAttempts || 0);
+    parsed.adminAuthSecurity.account.lockUntil = Number(parsed.adminAuthSecurity.account.lockUntil || 0);
+    parsed.adminAuthSecurity.account.lastFailedAt = Number(parsed.adminAuthSecurity.account.lastFailedAt || 0);
+    parsed.adminAuthSecurity.account.lastSuccessAt = Number(parsed.adminAuthSecurity.account.lastSuccessAt || 0);
+  }
+  if (!parsed.adminAuthSecurity.sources || typeof parsed.adminAuthSecurity.sources !== 'object') {
+    parsed.adminAuthSecurity.sources = {};
+  }
   parsed.users = parsed.users || [];
   parsed.riders = parsed.riders || [];
   parsed.restaurants = parsed.restaurants || [];
@@ -88,6 +138,49 @@ function normalizeDb(parsed) {
     customerBaseDeliveryFee: parseFloat(process.env.BASE_CUSTOMER_DELIVERY_FEE || '30.00'),
     customerPerKmDeliveryFee: parseFloat(process.env.PER_KM_CUSTOMER_DELIVERY_FEE || '12.50')
   }, parsed.settings || {});
+
+  // Auto-heal restaurant linkages and ensure valid user account in db.users
+  parsed.restaurants.forEach(r => {
+    if (!r || !r.id) return;
+    if (r.isActive === undefined) r.isActive = true;
+    if (r.isOpen === undefined) r.isOpen = true;
+    if (!Array.isArray(r.menu)) r.menu = [];
+
+    const cleanPhone = r.phone ? String(r.phone).replace(/\D/g, '').slice(-10) : '';
+    const cleanEmail = r.ownerEmail ? String(r.ownerEmail).trim().toLowerCase() : '';
+
+    let user = parsed.users.find(u => {
+      if (!u) return false;
+      if (u.restaurantId && u.restaurantId === r.id) return true;
+      if (r.userId && u.id === r.userId) return true;
+      if (cleanPhone && cleanPhone.length === 10 && u.phone && String(u.phone).replace(/\D/g, '').slice(-10) === cleanPhone) return true;
+      if (cleanEmail && u.email && u.email.toLowerCase() === cleanEmail) return true;
+      return false;
+    });
+
+    if (user) {
+      if (user.role !== 'admin' && user.role !== 'rider') {
+        user.role = 'restaurant';
+      }
+      user.restaurantId = r.id;
+      r.userId = user.id;
+      r.ownerId = user.id;
+    } else if (cleanPhone || cleanEmail) {
+      const newUser = {
+        id: r.userId || `usr_${r.id}`,
+        name: r.ownerName || r.name || 'Restaurant Owner',
+        phone: cleanPhone || '',
+        email: cleanEmail || (cleanPhone ? `${cleanPhone}@indfood.app` : ''),
+        role: 'restaurant',
+        restaurantId: r.id,
+        createdAt: r.createdAt || new Date().toISOString()
+      };
+      parsed.users.push(newUser);
+      r.userId = newUser.id;
+      r.ownerId = newUser.id;
+    }
+  });
+
   return parsed;
 }
 
@@ -173,24 +266,137 @@ function flushDbToDiskAtomic() {
   }
 }
 
+async function initPersistence(options = {}) {
+  if (isIsolatedTestMode()) {
+    pgActive = false;
+    pgAdapter = null;
+    memoryDb = loadDbFromDisk();
+    lastCommittedSnapshot = JSON.parse(JSON.stringify(memoryDb));
+    return { mode: 'isolated_test_file' };
+  }
+  if (isPostgresMode()) {
+    const Adapter = options.AdapterClass || PostgresAdapter;
+    pgAdapter = new Adapter({ databaseUrl: process.env.DATABASE_URL, poolFactory: options.poolFactory });
+    await pgAdapter.init();
+    const state = await pgAdapter.loadState(defaultData);
+    memoryDb = normalizeDb(state);
+    lastCommittedSnapshot = JSON.parse(JSON.stringify(memoryDb));
+    pgActive = true;
+    return { mode: 'postgres' };
+  }
+  if (isProductionEnv() || process.env.REQUIRE_POSTGRES === 'true') {
+    throw new Error('FATAL: PostgreSQL (DATABASE_URL) is required in production/REQUIRE_POSTGRES mode. JSON fallback is disabled.');
+  }
+  pgActive = false;
+  pgAdapter = null;
+  memoryDb = loadDbFromDisk();
+  lastCommittedSnapshot = JSON.parse(JSON.stringify(memoryDb));
+  return { mode: 'local_json_fallback' };
+}
+
+function getStorageMode() {
+  if (isIsolatedTestMode()) return 'isolated_test_file';
+  if (pgActive) return 'postgres';
+  return 'local_json_fallback';
+}
+
 function readDb() {
   if (!memoryDb) {
+    if (isPostgresMode() && !pgActive) {
+      throw new Error('PostgreSQL persistence not initialized. Call initPersistence() at startup.');
+    }
+    if (!isIsolatedTestMode() && (isProductionEnv() || process.env.REQUIRE_POSTGRES === 'true')) {
+      throw new Error('FATAL: PostgreSQL persistence is required in production. JSON fallback is disabled.');
+    }
     memoryDb = loadDbFromDisk();
+    lastCommittedSnapshot = JSON.parse(JSON.stringify(memoryDb));
   }
   return memoryDb;
 }
 
-function writeDb(data) {
+function enqueuePgWrite(snapshot, options = {}) {
+  const writePromise = pgWriteQueue.then(async () => {
+    try {
+      await pgAdapter.saveState(snapshot, options);
+      lastCommittedSnapshot = snapshot;
+    } catch (err) {
+      if (lastCommittedSnapshot) {
+        memoryDb = JSON.parse(JSON.stringify(lastCommittedSnapshot));
+      }
+      console.error('PostgreSQL writeDb error:', err.message);
+      throw err;
+    }
+  });
+  pendingWrites.add(writePromise);
+  writePromise.finally(() => {
+    pendingWrites.delete(writePromise);
+  }).catch(() => {});
+  pgWriteQueue = writePromise.catch(() => {});
+  return writePromise;
+}
+
+function writeDb(data, options = {}) {
   if (data) {
     memoryDb = normalizeDb(data);
   }
+  if (pgActive && pgAdapter) {
+    const snapshot = JSON.parse(JSON.stringify(memoryDb));
+    enqueuePgWrite(snapshot, options);
+    return memoryDb;
+  }
   flushDbToDiskAtomic();
+  lastCommittedSnapshot = memoryDb ? JSON.parse(JSON.stringify(memoryDb)) : null;
   return memoryDb;
 }
 
-// Ensure flush on process exit
+async function writeDbAsync(data, options = {}) {
+  if (data) {
+    memoryDb = normalizeDb(data);
+  }
+  if (pgActive && pgAdapter) {
+    const snapshot = JSON.parse(JSON.stringify(memoryDb));
+    await enqueuePgWrite(snapshot, options);
+    return memoryDb;
+  }
+  flushDbToDiskAtomic();
+  lastCommittedSnapshot = memoryDb ? JSON.parse(JSON.stringify(memoryDb)) : null;
+  return memoryDb;
+}
+
+function hasPendingWrites() {
+  return pendingWrites.size > 0;
+}
+
+async function flushWrites() {
+  if (pendingWrites.size === 0) return;
+  await Promise.all(Array.from(pendingWrites));
+}
+
+function appendAdminAuditLog({ adminId, adminUsername = '', action, targetType, targetId, details = {}, ip = '' }) {
+  const db = readDb();
+  db.adminAuditLogs = Array.isArray(db.adminAuditLogs) ? db.adminAuditLogs : [];
+  const entry = {
+    id: `aud_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
+    adminId: String(adminId || 'unknown'),
+    adminUsername: String(adminUsername || ''),
+    action: String(action || 'UNKNOWN'),
+    targetType: String(targetType || 'UNKNOWN'),
+    targetId: String(targetId || 'UNKNOWN'),
+    details: details && typeof details === 'object' ? details : {},
+    ip: String(ip || ''),
+    createdAt: new Date().toISOString()
+  };
+  db.adminAuditLogs.unshift(entry);
+  if (db.adminAuditLogs.length > 5000) {
+    db.adminAuditLogs = db.adminAuditLogs.slice(0, 5000);
+  }
+  writeDb(db, { auditEntry: entry });
+  return entry;
+}
+
+// Ensure flush on process exit (only for file-backed mode, never overwrite JSON in postgres mode)
 process.on('exit', () => {
-  if (memoryDb) {
+  if (memoryDb && !pgActive) {
     try {
       const dataStr = JSON.stringify(memoryDb, null, 2);
       fs.writeFileSync(DB_FILE, dataStr, 'utf-8');
@@ -200,5 +406,11 @@ process.on('exit', () => {
 
 module.exports = {
   readDb,
-  writeDb
+  writeDb,
+  writeDbAsync,
+  flushWrites,
+  hasPendingWrites,
+  initPersistence,
+  getStorageMode,
+  appendAdminAuditLog
 };

@@ -1,12 +1,24 @@
 const crypto = require('crypto');
 const razorpay = require('../config/razorpay');
 const { readDb, writeDb } = require('../models/db');
+const { authenticateCaller, isCustomerOwnerOfOrder } = require('./orderController');
 require('dotenv').config();
 
 function sanitizeOrder(order) {
   if (!order || typeof order !== 'object') return order;
   const clone = { ...order };
   delete clone.deliveryOtp;
+  delete clone.payloadFingerprint;
+  delete clone.idempotencyKey;
+  delete clone.razorpaySignature;
+  delete clone.riderOfferExpiries;
+  if (clone.financials && typeof clone.financials === 'object') {
+    const finClone = { ...clone.financials };
+    delete finClone.ownerCommission;
+    delete finClone.deliveryMargin;
+    delete finClone.ownerNetProfit;
+    clone.financials = finClone;
+  }
   return clone;
 }
 
@@ -27,7 +39,7 @@ function getRazorpayKey(req, res) {
  */
 async function verifyPayment(req, res) {
   try {
-    const { razorpay_order_id, razorpay_payment_id, razorpay_signature, orderId } = req.body;
+    const { razorpay_order_id, razorpay_payment_id, razorpay_signature, orderId } = req.body || {};
 
     if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
       return res.status(400).json({ success: false, message: 'Incomplete payment credentials' });
@@ -35,6 +47,24 @@ async function verifyPayment(req, res) {
 
     if (!orderId) {
       return res.status(400).json({ success: false, message: 'Order ID is required for verification' });
+    }
+
+    const db = readDb();
+    const auth = authenticateCaller(req, db);
+    if (!auth) {
+      return res.status(401).json({ success: false, message: 'Authentication required to verify payment' });
+    }
+    if (auth.role !== 'admin' && auth.role !== 'customer') {
+      return res.status(403).json({ success: false, message: 'Forbidden: Unauthorized role for payment verification' });
+    }
+
+    // Lookup local order in DB and verify caller ownership before signature/payment checks
+    const order = (db.orders || []).find(o => o.orderId === orderId);
+    if (!order) {
+      return res.status(404).json({ success: false, message: 'Order not found' });
+    }
+    if (auth.role !== 'admin' && !isCustomerOwnerOfOrder(auth, order)) {
+      return res.status(403).json({ success: false, message: "Forbidden: Cannot verify payment for another customer's order" });
     }
 
     // 1. Strict HMAC-SHA256 signature verification (B.1)
@@ -53,13 +83,6 @@ async function verifyPayment(req, res) {
 
     if (!isAuthentic) {
       return res.status(400).json({ success: false, message: 'Invalid payment signature! Fraud warning.' });
-    }
-
-    // Lookup local order in DB
-    const db = readDb();
-    const order = (db.orders || []).find(o => o.orderId === orderId);
-    if (!order) {
-      return res.status(404).json({ success: false, message: 'Order not found' });
     }
 
     // 2. Enforce strict matching between local order's razorpayOrderId and verification order ID (B.2)
@@ -207,8 +230,10 @@ async function verifyPayment(req, res) {
 
     if (req.io) {
       const publicOrder = sanitizeOrder(order);
-      req.io.emit('new_order_restaurant', publicOrder);
-      req.io.emit('global_order_update', publicOrder);
+      req.io.to(`restaurant_${order.restaurantId}`).emit('new_order_restaurant', publicOrder);
+      req.io.to(`order_${order.orderId}`).emit('order_status_updated', publicOrder);
+      req.io.to('admin_room').emit('new_order_restaurant', publicOrder);
+      req.io.to('admin_room').emit('global_order_update', publicOrder);
     }
 
     return res.json({
@@ -291,8 +316,10 @@ function handleRazorpayWebhook(req, res) {
 
           if (req.io) {
             const publicOrder = sanitizeOrder(order);
-            req.io.emit('new_order_restaurant', publicOrder);
-            req.io.emit('global_order_update', publicOrder);
+            req.io.to(`restaurant_${order.restaurantId}`).emit('new_order_restaurant', publicOrder);
+            req.io.to(`order_${order.orderId}`).emit('order_status_updated', publicOrder);
+            req.io.to('admin_room').emit('new_order_restaurant', publicOrder);
+            req.io.to('admin_room').emit('global_order_update', publicOrder);
           }
         }
       }

@@ -1,3 +1,4 @@
+require('./testDbIsolation');
 const assert = require('assert');
 const { getRiderDashboardStats, toggleRiderOnlineStatus } = require('../src/controllers/kycController');
 const { readDb, writeDb } = require('../src/models/db');

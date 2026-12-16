@@ -1,7 +1,7 @@
 const jwt = require('jsonwebtoken');
-const { readDb, writeDb } = require('../models/db');
+const { readDb, writeDb, appendAdminAuditLog } = require('../models/db');
 const { generatePermanentRiderId } = require('../utils/idGenerator');
-const { generateUserJwt, verifyServerOtp } = require('./authController');
+const { generateUserJwt, verifyServerOtp, verifyAuthProof } = require('./authController');
 const { getJwtSecret } = require('../config/jwt');
 const sessionManager = require('../services/sessionManager');
 
@@ -41,7 +41,7 @@ async function submitKyc(req, res) {
   const { userId, name, mobileNumber, phone, panNumber, aadhaarNumber, dob, selfiePhoto, bikeNumber, vehicleNumber, vehicleType, drivingLicense, dlPhoto, bankDetails, address, city, pincode } = req.body;
   const riderName = (name || '').trim();
   const riderPhone = (mobileNumber || phone || '').toString().trim();
-  const riderPan = (panNumber || aadhaarNumber || '').toString().trim().toUpperCase();
+  const riderPan = (panNumber || aadhaarNumber || drivingLicense || '').toString().trim().toUpperCase();
   const riderDob = (dob || '').toString().trim();
   const riderBike = (bikeNumber || vehicleNumber || '').toString().trim().toUpperCase();
   const riderSelfie = (selfiePhoto || '').toString().trim();
@@ -49,7 +49,8 @@ async function submitKyc(req, res) {
   if (!riderName) {
     return res.status(400).json({ success: false, message: 'Kripya apna Poora Naam dalein' });
   }
-  if (!riderPhone || riderPhone.length < 10) {
+  const cleanPhone = riderPhone.replace(/\D/g, '').slice(-10);
+  if (!riderPhone || cleanPhone.length !== 10) {
     return res.status(400).json({ success: false, message: '10-digit mobile number bharna anivarya hai' });
   }
   if (!riderPan || riderPan.length < 8) {
@@ -58,8 +59,6 @@ async function submitKyc(req, res) {
   if (!riderDob) {
     return res.status(400).json({ success: false, message: 'Kripya Janm Tithi (Date of Birth) select karein' });
   }
-
-  const cleanPhone = riderPhone.replace(/\D/g, '').slice(-10);
 
   // If a parallel registration is currently in-flight for this phone, await its completion
   if (inFlightRegistrations.has(cleanPhone)) {
@@ -79,6 +78,8 @@ async function submitKyc(req, res) {
     resolveInFlight = resolve;
     rejectInFlight = reject;
   });
+  // Prevent UnhandledPromiseRejection if no concurrent caller awaits this promise on error
+  inFlightPromise.catch(() => {});
   inFlightRegistrations.set(cleanPhone, inFlightPromise);
 
   try {
@@ -90,14 +91,19 @@ async function submitKyc(req, res) {
 
     const db = readDb();
 
+    const normalize10 = (val) => {
+      const d = val ? String(val).replace(/\D/g, '').slice(-10) : '';
+      return d.length === 10 ? d : '';
+    };
+
     // Strict Account Overwrite Guard: Customer, Admin & Restaurant accounts cannot be converted to Rider via KYC
-    const existingRiderByPhone = (db.riders || []).find(r => r.phone && String(r.phone).replace(/\D/g, '').slice(-10) === cleanPhone);
-    const existingUserByPhone = (db.users || []).find(u => u.phone && String(u.phone).replace(/\D/g, '').slice(-10) === cleanPhone);
+    const existingRiderByPhone = (db.riders || []).find(r => normalize10(r.phone) === cleanPhone);
+    const existingUserByPhone = (db.users || []).find(u => normalize10(u.phone) === cleanPhone);
 
     const existingUserCheck = existingUserByPhone || (userId ? (db.users || []).find(u => u.id === userId) : null);
     const existingCustomerOrder = (db.orders || []).find(o =>
       (userId && o.customerId === userId) ||
-      (o.customerPhone && String(o.customerPhone).replace(/\D/g, '').slice(-10) === cleanPhone)
+      (normalize10(o.customerPhone) === cleanPhone)
     );
 
     const isCustomer = (existingUserCheck && existingUserCheck.role === 'customer') || (!existingUserCheck && existingCustomerOrder);
@@ -118,8 +124,8 @@ async function submitKyc(req, res) {
     }
 
     const existingRestCheck = (db.restaurants || []).find(r =>
-      (r.id && r.id === userId) ||
-      (r.phone && String(r.phone).replace(/\D/g, '').slice(-10) === cleanPhone)
+      (r.id && userId && r.id === userId) ||
+      (normalize10(r.phone) === cleanPhone)
     );
     if (existingRestCheck) {
       const errRes = {
@@ -135,52 +141,64 @@ async function submitKyc(req, res) {
 
     let rider = existingRiderByPhone || (userId ? (db.riders || []).find(r => r.userId === userId) : null);
 
-    // Existing Phone Authentication Guard:
-    // For an existing registered phone/rider, a new Rider JWT cannot be issued without verified authentication session or verified server-side OTP
-    if (rider || existingUserCheck) {
-      let isAuthenticated = false;
-      const authHeader = req.headers ? (req.headers['authorization'] || req.headers['x-auth-token'] || req.headers['x-session-token'] || '') : '';
-      const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : authHeader.trim();
+    // Strict Caller Authentication Guard for ALL KYC submissions:
+    // Prevents unverified account creation / arbitrary rider JWT minting.
+    let isAuthenticated = false;
+    const authHeader = req.headers ? (req.headers['authorization'] || req.headers['x-auth-token'] || req.headers['x-session-token'] || '') : '';
+    const callerToken = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : authHeader.trim();
 
-      if (token) {
-        try {
-          const decoded = jwt.verify(token, getJwtSecret());
-          if (!sessionManager.isTokenRevoked(token, decoded)) {
-            const validRoles = ['rider', 'admin'];
-            const matchesExistingRecord = Boolean(
-              (decoded.phone && String(decoded.phone).replace(/\D/g, '').slice(-10) === cleanPhone) ||
+    if (callerToken) {
+      try {
+        const decoded = jwt.verify(callerToken, getJwtSecret());
+        if (!sessionManager.isTokenRevoked(callerToken, decoded)) {
+          const validRoles = ['rider', 'admin'];
+          const decodedPhone = decoded.phone ? String(decoded.phone).replace(/\D/g, '').slice(-10) : '';
+          const callerRider = decoded.id ? (db.riders || []).find(r => r.userId === decoded.id) : null;
+          const callerPhoneMismatch = Boolean(decodedPhone && decodedPhone !== cleanPhone);
+          const callerRiderMismatch = Boolean(callerRider && callerRider.phone && String(callerRider.phone).replace(/\D/g, '').slice(-10) !== cleanPhone);
+          const matchesTarget = Boolean(
+            decoded.role === 'admin' ||
+            (!callerPhoneMismatch && !callerRiderMismatch && (
+              (decodedPhone && decodedPhone === cleanPhone) ||
               (existingRiderByPhone && decoded.id && decoded.id === existingRiderByPhone.userId) ||
               (existingRiderByPhone && decoded.permanentRiderId && decoded.permanentRiderId === existingRiderByPhone.permanentRiderId) ||
-              (existingUserByPhone && decoded.id && decoded.id === existingUserByPhone.id)
-            );
-            if (decoded && validRoles.includes(decoded.role) && (matchesExistingRecord || decoded.role === 'admin')) {
-              isAuthenticated = true;
-            }
+              (existingUserByPhone && decoded.id && decoded.id === existingUserByPhone.id) ||
+              (existingUserCheck && decoded.id && decoded.id === existingUserCheck.id) ||
+              (!existingRiderByPhone && !existingUserCheck && !callerRider && !decodedPhone && decoded.id)
+            ))
+          );
+          if (decoded && validRoles.includes(decoded.role) && matchesTarget) {
+            isAuthenticated = true;
           }
-        } catch (e) {
-          // Token invalid or expired
         }
+      } catch (e) {
+        // Token invalid or expired
       }
+    }
 
-      // Genuine Server-Side Verified OTP check (single-use, phone-bound, not expired)
-      const { otp } = req.body;
-      if (!isAuthenticated && otp) {
-        if (verifyServerOtp(cleanPhone, otp)) {
-          isAuthenticated = true;
+    // Genuine Server-Side Verified Proof (OTP or Firebase Phone ID Token)
+    const { otp = '', firebaseIdToken = '', idToken = '' } = req.body;
+    if (!isAuthenticated && (otp || firebaseIdToken || idToken)) {
+      const proof = await verifyAuthProof({
+        phone: cleanPhone,
+        otp,
+        firebaseIdToken: firebaseIdToken || idToken || ''
+      });
+      if (proof.valid) {
+        isAuthenticated = true;
+      }
+    }
+
+    if (!isAuthenticated) {
+      const errRes = {
+        status: 401,
+        data: {
+          success: false,
+          message: 'Authentication required: Verified Rider session token, Firebase Phone ID token, or server-verified OTP is required.'
         }
-      }
-
-      if (!isAuthenticated) {
-        const errRes = {
-          status: 401,
-          data: {
-            success: false,
-            message: 'Authentication required: Verified Rider session token or valid server-side verified OTP is required for an existing registered phone number.'
-          }
-        };
-        resolveInFlight(errRes);
-        return res.status(errRes.status).json(errRes.data);
-      }
+      };
+      resolveInFlight(errRes);
+      return res.status(errRes.status).json(errRes.data);
     }
 
     if (!rider) {
@@ -313,6 +331,21 @@ async function submitKyc(req, res) {
       }
     }
 
+    const safeRiderSummary = {
+      userId: rider.userId,
+      phone: rider.phone,
+      name: rider.name,
+      permanentRiderId: rider.permanentRiderId,
+      kycStatus: rider.kycStatus,
+      isOnline: rider.isOnline,
+      vehicleType: rider.vehicleType || 'Bike',
+      bikeNumber: rider.bikeNumber,
+      hasSelfie: Boolean(rider.selfiePhoto),
+      hasDlPhoto: Boolean(rider.dlPhoto),
+      createdAt: rider.createdAt,
+      submittedAt: rider.kycDocuments ? rider.kycDocuments.submittedAt : new Date().toISOString()
+    };
+
     const responsePayload = {
       success: true,
       message: isApproved
@@ -320,7 +353,7 @@ async function submitKyc(req, res) {
         : `KYC submitted successfully! Application is PENDING Admin verification. Permanent Partner ID: ${rider.permanentRiderId}`,
       permanentRiderId: rider.permanentRiderId,
       kycStatus: rider.kycStatus,
-      rider,
+      rider: safeRiderSummary,
       token
     };
 
@@ -348,14 +381,47 @@ function getRiderStatus(req, res) {
   if (!rider) {
     return res.status(404).json({ success: false, message: 'Rider not found' });
   }
+
+  let includeSensitivePii = false;
+  const authHeader = req.headers ? (req.headers['authorization'] || req.headers['x-auth-token'] || req.headers['x-session-token'] || '') : '';
+  const callerToken = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : authHeader.trim();
+  if (callerToken) {
+    try {
+      const decoded = jwt.verify(callerToken, getJwtSecret());
+      if (decoded && !sessionManager.isTokenRevoked(callerToken, decoded)) {
+        const decodedPhone = decoded.phone ? String(decoded.phone).replace(/\D/g, '').slice(-10) : '';
+        const riderPhone = rider.phone ? String(rider.phone).replace(/\D/g, '').slice(-10) : '';
+        if (
+          decoded.role === 'admin' ||
+          (decoded.role === 'rider' && (
+            (decoded.id && decoded.id === rider.userId) ||
+            (decoded.permanentRiderId && decoded.permanentRiderId === rider.permanentRiderId) ||
+            (decodedPhone && riderPhone && decodedPhone === riderPhone)
+          ))
+        ) {
+          includeSensitivePii = true;
+        }
+      }
+    } catch (_) {}
+  }
+
   const kycStatus = rider.kycStatus || 'NOT_SUBMITTED';
   const isApproved = (kycStatus === 'APPROVED');
+  const riderPayload = includeSensitivePii
+    ? { ...rider, kycStatus }
+    : {
+        userId: rider.userId,
+        name: rider.name,
+        permanentRiderId: rider.permanentRiderId || null,
+        kycStatus,
+        isOnline: Boolean(rider.isOnline),
+        isBlocked: Boolean(rider.isBlocked),
+        vehicleType: rider.vehicleType || 'Bike',
+        createdAt: rider.createdAt
+      };
   return res.json({
     success: true,
-    rider: {
-      ...rider,
-      kycStatus
-    },
+    rider: riderPayload,
     kycStatus,
     isApproved,
     permanentRiderId: rider.permanentRiderId || null
@@ -372,8 +438,12 @@ function approveKyc(req, res) {
     return res.status(400).json({ success: false, message: 'userId or phone is required' });
   }
 
+  const cleanPhone = phone ? String(phone).replace(/\D/g, '').slice(-10) : '';
   const db = readDb();
-  const rider = db.riders.find(r => (userId && r.userId === userId) || (phone && r.phone === phone));
+  const rider = db.riders.find(r =>
+    (userId && (r.userId === userId || r.permanentRiderId === userId)) ||
+    (cleanPhone && r.phone && String(r.phone).replace(/\D/g, '').slice(-10) === cleanPhone)
+  );
   if (!rider) {
     return res.status(404).json({ success: false, message: 'Rider profile not found' });
   }
@@ -392,6 +462,15 @@ function approveKyc(req, res) {
   rider.rejectionReason = null;
 
   writeDb(db);
+  appendAdminAuditLog({
+    adminId: (req.adminUser && req.adminUser.id) || 'admin',
+    adminUsername: (req.adminUser && (req.adminUser.username || req.adminUser.email)) || 'admin',
+    action: 'APPROVE_RIDER_KYC',
+    targetType: 'rider',
+    targetId: rider.permanentRiderId || rider.userId || rider.phone,
+    details: { phone: rider.phone || '', permanentRiderId: rider.permanentRiderId || '' },
+    ip: req.ip || ''
+  });
 
   if (req.io) {
     const statusPayload = {
@@ -434,12 +513,29 @@ function approveKyc(req, res) {
 /**
  * Rider Login with registered mobile number
  */
-function riderLogin(req, res) {
-  const { phone } = req.body;
+async function riderLogin(req, res) {
+  const { phone, otp = '', firebaseIdToken = '', idToken = '' } = req.body;
   if (!phone || phone.toString().trim().length < 10) {
     return res.status(400).json({ success: false, message: '10-digit mobile number bharna anivarya hai' });
   }
   const cleanPhone = phone.toString().trim().replace(/\D/g, '').slice(-10);
+  if (cleanPhone.length < 10) {
+    return res.status(400).json({ success: false, message: '10-digit mobile number bharna anivarya hai' });
+  }
+
+  // Enforce genuine server-side verification (OTP or Firebase Phone ID token)
+  const proof = await verifyAuthProof({
+    phone: cleanPhone,
+    otp,
+    firebaseIdToken: firebaseIdToken || idToken || ''
+  });
+  if (!proof.valid) {
+    return res.status(401).json({
+      success: false,
+      message: proof.reason || 'Authentication required: Valid server-verified OTP or Firebase ID token is required for rider login.'
+    });
+  }
+
   const db = readDb();
 
   // Strict Account Overwrite Guard: Customer, Admin & Restaurant accounts cannot log in as Rider
@@ -522,8 +618,12 @@ function riderLogin(req, res) {
  */
 function rejectKyc(req, res) {
   const { userId, phone, reason, rejectionReason } = req.body;
+  const cleanPhone = phone ? String(phone).replace(/\D/g, '').slice(-10) : '';
   const db = readDb();
-  const rider = db.riders.find(r => (userId && r.userId === userId) || (phone && r.phone === phone));
+  const rider = db.riders.find(r =>
+    (userId && (r.userId === userId || r.permanentRiderId === userId)) ||
+    (cleanPhone && r.phone && String(r.phone).replace(/\D/g, '').slice(-10) === cleanPhone)
+  );
   if (!rider) {
     return res.status(404).json({ success: false, message: 'Rider profile not found' });
   }
@@ -535,6 +635,15 @@ function rejectKyc(req, res) {
   rider.isOnline = false;
 
   writeDb(db);
+  appendAdminAuditLog({
+    adminId: (req.adminUser && req.adminUser.id) || 'admin',
+    adminUsername: (req.adminUser && (req.adminUser.username || req.adminUser.email)) || 'admin',
+    action: 'REJECT_RIDER_KYC',
+    targetType: 'rider',
+    targetId: rider.permanentRiderId || rider.userId || rider.phone,
+    details: { reason: actualReason },
+    ip: req.ip || ''
+  });
   sessionManager.disconnectSocketsForUser(rider.userId, req.io);
   sessionManager.disconnectSocketsForUser(rider.permanentRiderId, req.io);
 
@@ -593,12 +702,16 @@ function getRiderDashboardStats(req, res) {
   const db = readDb();
 
   // 1. Authenticate caller (Rider token, query riderId/phone, or Admin)
-  const authHeader = req.headers['authorization'] || '';
-  const token = authHeader.startsWith('Bearer ')
-    ? authHeader.slice(7).trim()
-    : (req.headers['x-auth-token'] || req.headers['x-session-token'] || '');
+  const authHeader = (req.headers && (req.headers['authorization'] || req.headers['x-auth-token'] || req.headers['x-session-token'])) || '';
+  let token = '';
+  if (authHeader) {
+    token = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : authHeader.trim();
+  }
 
   let authenticatedRider = null;
+  if (!token) {
+    return res.status(401).json({ success: false, message: 'Authentication required to access rider dashboard stats.' });
+  }
   if (token) {
     try {
       const decoded = jwt.verify(token, getJwtSecret());
@@ -833,12 +946,16 @@ function toggleRiderOnlineStatus(req, res) {
   const { isOnline, riderUserId, riderId, phone } = req.body;
 
   // 1. Authenticate caller
-  const authHeader = req.headers['authorization'] || '';
-  const token = authHeader.startsWith('Bearer ')
-    ? authHeader.slice(7).trim()
-    : (req.headers['x-auth-token'] || req.headers['x-session-token'] || '');
+  const authHeader = (req.headers && (req.headers['authorization'] || req.headers['x-auth-token'] || req.headers['x-session-token'])) || '';
+  let token = '';
+  if (authHeader) {
+    token = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : authHeader.trim();
+  }
 
   let authenticatedRider = null;
+  if (!token) {
+    return res.status(401).json({ success: false, message: 'Authentication required to modify rider online status.' });
+  }
   if (token) {
     try {
       const decoded = jwt.verify(token, getJwtSecret());
