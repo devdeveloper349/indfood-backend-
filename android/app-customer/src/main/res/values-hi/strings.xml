@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">INDfood</string>
+    <string name="nav_home">होम</string>
+    <string name="nav_search">खोजें</string>
+    <string name="nav_orders">ऑर्डर</string>
+    <string name="nav_offers">ऑफ़र</string>
+    <string name="nav_profile">प्रोफ़ाइल</string>
+</resources>

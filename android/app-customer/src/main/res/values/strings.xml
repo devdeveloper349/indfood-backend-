@@ -1,0 +1,9 @@
+<resources>
+    <string name="app_name">INDfood</string>
+    <string name="nav_home">Home</string>
+    <string name="nav_search">Search</string>
+    <string name="nav_orders">Orders</string>
+    <string name="nav_offers">Offers</string>
+    <string name="nav_profile">Profile</string>
+    <style name="Theme.IndFood" parent="android:Theme.Material.Light.NoActionBar" />
+</resources>

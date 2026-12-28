@@ -1,0 +1,9 @@
+{
+  "mcp": {
+    "Neon": {
+      "type": "remote",
+      "url": "https://mcp.neon.tech/mcp?projectId=icy-bird-52081113",
+      "enabled": true
+    }
+  }
+}

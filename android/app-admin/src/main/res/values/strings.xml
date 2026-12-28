@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">INDfood Admin</string>
+    <style name="Theme.IndFood" parent="android:Theme.Material.Light.NoActionBar" />
+</resources>

@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">INDfood Restaurant</string>
+    <string name="nav_orders">Orders</string>
+    <string name="nav_menu">Menu</string>
+    <string name="nav_settings">Settings</string>
+    <style name="Theme.IndFood" parent="android:Theme.Material.Light.NoActionBar" />
+</resources>
