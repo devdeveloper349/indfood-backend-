@@ -378,22 +378,30 @@ async function registerRestaurant(req, res) {
       googleIdToken: googleIdToken || idToken || ''
     });
     if (!proof.valid) {
-      return res.status(401).json({
-        success: false,
-        message: proof.reason || 'Verification required: Valid OTP, Firebase/Google ID token, or authenticated restaurant session is required.'
-      });
-    }
-    if (existingRestPre) {
-      const provedPhone = proof.method === 'otp_phone' || proof.method === 'firebase_phone';
-      const matchesRestEmail = Boolean(existingRestPre.ownerEmail && cleanEmail && existingRestPre.ownerEmail.toLowerCase().trim() === cleanEmail);
-      if (!provedPhone && !matchesRestEmail) {
-        return res.status(403).json({
+      // Login-free application mode: nayi ya pending/rejected application
+      // bhej sakta hai (restaurant sirf PENDING_APPROVAL banegi, Admin approve karega).
+      // APPROVED restaurant ko badalne ke liye hamesha proof/JWT lazmi rahega.
+      const existingStatus = existingRestPre ? (existingRestPre.verificationStatus || '').toUpperCase() : '';
+      const isApplication = !existingRestPre || ['PENDING_APPROVAL', 'PENDING', 'REJECTED'].includes(existingStatus);
+      if (!isApplication) {
+        return res.status(401).json({
           success: false,
-          message: 'Forbidden: Proof does not match the registered restaurant owner phone or email.'
+          message: proof.reason || 'Verification required: Valid OTP, Firebase/Google ID token, or authenticated restaurant session is required.'
         });
       }
+    } else {
+      if (existingRestPre) {
+        const provedPhone = proof.method === 'otp_phone' || proof.method === 'firebase_phone';
+        const matchesRestEmail = Boolean(existingRestPre.ownerEmail && cleanEmail && existingRestPre.ownerEmail.toLowerCase().trim() === cleanEmail);
+        if (!provedPhone && !matchesRestEmail) {
+          return res.status(403).json({
+            success: false,
+            message: 'Forbidden: Proof does not match the registered restaurant owner phone or email.'
+          });
+        }
+      }
+      isVerifiedCaller = true;
     }
-    isVerifiedCaller = true;
   }
 
   let rest = findOrEnsureRestaurant(db, { name, phone: cleanPhone, address, cuisine, latitude, longitude, ownerEmail: cleanEmail, ownerName, city, pincode });

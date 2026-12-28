@@ -190,15 +190,22 @@ async function submitKyc(req, res) {
     }
 
     if (!isAuthenticated) {
-      const errRes = {
-        status: 401,
-        data: {
-          success: false,
-          message: 'Authentication required: Verified Rider session token, Firebase Phone ID token, or server-verified OTP is required.'
-        }
-      };
-      resolveInFlight(errRes);
-      return res.status(errRes.status).json(errRes.data);
+      // Login-free application mode: naya ya pending/rejected rider apni KYC
+      // application bhej sakta hai (sirf PENDING banegi, Admin approve karega).
+      // APPROVED rider ko bina login overwrite karna hamesha band rahega.
+      const existingStatus = rider ? (rider.kycStatus || '').toUpperCase() : '';
+      const isApplication = !rider || ['PENDING', 'SUBMITTED', 'REJECTED', 'NOT_SUBMITTED'].includes(existingStatus);
+      if (!isApplication) {
+        const errRes = {
+          status: 401,
+          data: {
+            success: false,
+            message: 'Authentication required: Verified Rider session token, Firebase Phone ID token, or server-verified OTP is required.'
+          }
+        };
+        resolveInFlight(errRes);
+        return res.status(errRes.status).json(errRes.data);
+      }
     }
 
     if (!rider) {

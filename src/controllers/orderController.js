@@ -560,13 +560,46 @@ async function createOrder(req, res) {
 
     const db = readDb();
 
-    // Strict Caller Authentication & Customer Identity Binding (Prevent account takeover & victim JWT minting)
-    const auth = authenticateCaller(req, db);
+    // Caller Authentication: logged-in customer JWT, ya login-free guest order.
+    // Guest mode (login hata diya gaya hai): naam+phone+address se order jata hai,
+    // phone se guest customer ban jata hai aur token milta hai taake orders/tracking chale.
+    let auth = authenticateCaller(req, db);
+    let guestToken = null;
     if (!auth) {
-      return res.status(401).json({
-        success: false,
-        message: 'Authentication required: Please log in with a valid customer session before placing an order.'
-      });
+      const guestPhone = customerPhone ? String(customerPhone).replace(/\D/g, '').slice(-10) : '';
+      if (guestPhone.length !== 10) {
+        return res.status(401).json({
+          success: false,
+          message: 'Authentication required: Please log in with a valid customer session before placing an order.'
+        });
+      }
+      db.users = db.users || [];
+      let guestUser = db.users.find(u => u.role === 'customer' && u.phone && String(u.phone).replace(/\D/g, '').slice(-10) === guestPhone);
+      if (!guestUser) {
+        guestUser = {
+          id: `cust_${guestPhone}`,
+          phone: guestPhone,
+          name: (customerName || 'Customer').toString().trim() || 'Customer',
+          email: `${guestPhone}@indfood.app`,
+          role: 'customer',
+          createdAt: new Date().toISOString()
+        };
+        db.users.push(guestUser);
+      }
+      auth = {
+        userId: guestUser.id,
+        phone: guestPhone,
+        email: guestUser.email || '',
+        role: 'customer',
+        name: guestUser.name || customerName || '',
+        restaurantId: null,
+        permanentRiderId: null
+      };
+      guestToken = jwt.sign(
+        { id: guestUser.id, phone: guestPhone, email: guestUser.email || '', role: 'customer', name: guestUser.name || customerName || '' },
+        getJwtSecret(),
+        { expiresIn: '30d' }
+      );
     }
     if (auth.role !== 'customer' && auth.role !== 'admin') {
       return res.status(403).json({
@@ -947,6 +980,7 @@ async function createOrder(req, res) {
       success: true,
       message: 'Order created successfully!',
       order: newOrder,
+      customerToken: guestToken || null,
       razorpayOrder: razorpayOrder ? {
         id: razorpayOrder.id,
         amount: razorpayOrder.amount,
